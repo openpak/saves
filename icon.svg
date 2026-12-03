@@ -1,16 +1,25 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6366f1"/>
-      <stop offset="100%" stop-color="#4338ca"/>
+    <linearGradient id="op-bg" x1="68" y1="44" x2="444" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="55%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#0f2964"/>
+    </linearGradient>
+    <linearGradient id="op-sig" x1="250" y1="120" x2="380" y2="270" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7ef2ff"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="op-rim" x1="68" y1="44" x2="444" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.34"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.24"/>
     </linearGradient>
   </defs>
-  <circle cx="256" cy="256" r="256" fill="url(#bg)"/>
-  <circle cx="256" cy="256" r="180" stroke="white" stroke-width="20" fill="none" opacity="0.9"/>
-  <path d="M160 256c0-53 43-96 96-96s96 43 96 96-43 96-96 96" stroke="white" stroke-width="20" stroke-linecap="round" fill="none" opacity="0.9"/>
-  <g stroke="white" stroke-width="15" stroke-linecap="round" stroke-linejoin="round" fill="none" opacity="0.9">
-    <path d="M304.8 289.5a27.5 27.5 0 0 0-15.8-50h-6.9a44 44 0 1 0-75.6 40.1"/>
-    <polyline points="278 278 256 256 234 278"/>
-    <line x1="256" y1="256" x2="256" y2="305.5"/>
-  </g>
+  <path d="M116 44 H322 C336 44 349 50 359 60 L428 129 C438 139 444 152 444 166 V420 C444 446.5 422.5 468 396 468 H116 C89.5 468 68 446.5 68 420 V92 C68 65.5 89.5 44 116 44 Z" fill="url(#op-bg)"/>
+  <path d="M116 50 H322 C334 50 346 55 355 64 L424 133 C433 142 438 154 438 166 V420 C438 443.2 419.2 462 396 462 H116 C92.8 462 74 443.2 74 420 V92 C74 68.8 92.8 50 116 50 Z" stroke="url(#op-rim)" stroke-width="6"/>
+  <rect x="176" y="424" width="160" height="14" rx="7" fill="#ffffff" fill-opacity="0.22"/>
+  <path d="M336.6 284 A92 92 0 1 1 230 177.4" stroke="#ffffff" stroke-width="38" stroke-linecap="round"/>
+  <circle cx="246" cy="268" r="32" fill="#ffffff"/>
+  <path d="M283.4 183.9 A92 92 0 0 1 330.1 230.6" stroke="url(#op-sig)" stroke-width="36" stroke-linecap="round"/>
+  <path d="M304.8 142.8 A138 138 0 0 1 371.2 209.2" stroke="url(#op-sig)" stroke-width="28" stroke-linecap="round"/>
 </svg>
