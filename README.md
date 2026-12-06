@@ -35,6 +35,19 @@ go run ./cmd/saves
 
 PRDs: openpak/prds (private)
 
+## Local testing and contributing
+
+Run the clean-checkout check without owner credentials or production access:
+
+```sh
+GOWORK=off go vet ./... && GOWORK=off go test -race ./...
+```
+
+Use `example.env` and local throwaway storage/Postgres; never test against production buckets.
+
+- **Quickstart & starter tasks:** [Repository quickstarts](https://docs.openpak.org/contributors/quickstarts/) · [Contributor backlog](https://docs.openpak.org/contributors/backlog/) · [Ports](https://docs.openpak.org/contributors/ports/)
+- **Owner & triage:** `core` team · [Issues](https://github.com/openpak/saves/issues) · [CONTRIBUTING.md](https://github.com/openpak/.github/blob/main/CONTRIBUTING.md) · [SECURITY.md](https://github.com/openpak/.github/blob/main/SECURITY.md)
+
 ## Licence
 
 AGPL-3.0-only. See [LICENSE](LICENSE).
