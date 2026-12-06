@@ -12,7 +12,11 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Build every arch, push nothing
+        description: Build every arch, push nothing (safe default)
+        type: boolean
+        default: true
+      promote_latest:
+        description: Explicitly update :latest (production auto-update channel); leave false for RC/staging builds
         type: boolean
         default: false
 
@@ -82,11 +86,33 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GHCR_TOKEN }}
       - working-directory: ${{ runner.temp }}/digests
+        env:
+          PROMOTE_LATEST: ${{ github.event_name == 'workflow_dispatch' && inputs.promote_latest || false }}
         run: |
           set -e
-          case "${GITHUB_REF_NAME}" in v*) VER="${GITHUB_REF_NAME#v}";; *) VER="";; esac
-          TAGS="latest"; [ -n "$VER" ] && TAGS="$TAGS $VER $(echo "$VER" | cut -d. -f1,2)"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAGS=""
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            VER="${GITHUB_REF_NAME#v}"
+            case "$VER" in
+              *-*)
+                # Pre-release / RC tag (e.g. v1.2.3-rc.1): immutable candidate only, never updates :latest
+                TAGS="$VER"
+                ;;
+              *)
+                TAGS="$VER $(echo "$VER" | cut -d. -f1,2) latest"
+                ;;
+            esac
+          else
+            # Manual workflow_dispatch: immutable sha candidate unless promote_latest=true
+            TAGS="sha-${SHORT_SHA}"
+            if [ "${PROMOTE_LATEST}" = "true" ]; then
+              TAGS="$TAGS latest"
+            fi
+          fi
           ARGS=""; for t in $TAGS; do ARGS="$ARGS -t $IMG:$t"; done
           # shellcheck disable=SC2046,SC2086
           docker buildx imagetools create $ARGS $(printf "$IMG@sha256:%s " *)
-          echo "pushed $IMG: $TAGS"
+          FIRST_TAG=$(echo "$TAGS" | awk '{print $1}')
+          DIGEST=$(docker buildx imagetools inspect "$IMG:$FIRST_TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          echo "pushed $IMG: $TAGS (digest: $IMG@$DIGEST)"
