@@ -3,6 +3,14 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.7.0 — 2026-12-11
+
+- **Google Drive hardening:** uploads larger than 4 MiB or without a known length now stream through Google Drive resumable upload sessions (`uploadType=resumable`, 4 MiB chunks, `308` -> `200`/`201`) so Switch 8 MiB component uploads never hit Drive's 5 MiB multipart cap; `"OpenPak saves"` folder lookup/creation is mutex-serialized; expired access tokens (`401`) and trashed cached folder IDs (`404`) refresh and recover automatically; queries order by `modifiedTime desc`.
+- **Server-side AEAD encryption and tamper detection:** every save component and neutral blob written to player-connected remote storage (`gdrive`, `onedrive`, `s3`, `webdav`) is now encrypted with streaming 64 KiB chunked AES-256-GCM (`v1-aes256gcm-64k`, `OPSV` header) using a per-blob HKDF key and AAD bound to the immutable blob key, chunk index, and final-chunk flag; `Put` presigned URLs are bypassed on encrypted backends so all transfers pass through `saves`.
+- **Read-time verification & audit:** downloads, exports, Switch fetches, and storage migrations verify AEAD authentication tags plus recorded plaintext and ciphertext sizes and SHA-256 digests (pre-verifying parts up to 16 MiB before sending HTTP `200`). Any modification, truncation, trailing bytes, or file swap inside Google Drive is rejected with HTTP `502` and logged to `audit` as `tamper_detected`.
+- **Migrations & key rotation:** Postgres `parts` gains `content_sha256`, `enc_scheme`, `enc_key_id`, `cipher_size`, and `cipher_sha256` automatically at startup; `SAVES_BLOB_ENCRYPTION_KEY` configures the primary master key and `SAVES_BLOB_ENCRYPTION_KEY_OLD` accepts comma-separated prior keys while moving storage (`Move`) decrypts/re-encrypts and verifies read-back atomically.
+- Previously unreleased: `DELETE /internal/accounts/{account}/saves` account erasure (fails with 503 if OpenPak-hosted bytes remain).
+
 ## v0.6.2 — 2026-11-05
 
 - `app rekey`: re-seals every stored storage setting from `SAVES_CREDENTIAL_KEY_OLD` to `SAVES_CREDENTIAL_KEY`, one row at a time (compare-and-swap, read back and opened under the new key); repeatable, prints counts only. Run with the service stopped, then start it on the new key
@@ -16,13 +24,6 @@ of truth; this file is the readable summary.
 - the OpenPak-hosted allowance now stores its bytes in Postgres (tables `blob_objects` and `blob_chunks`, 4 MiB chunk rows, streamed both ways, a pool of 3 connections of its own), so one database backup covers the saves too. Created at start, nothing to run
 - at start, every file under `SAVES_LOCAL_DIR` is imported once: each copy is read back and checked by size and sha256, a part already stored identically is skipped (restarts change nothing), a part the database holds with other content is kept as the newer one, and the files are never modified or deleted. A failed verification stops the service. The log line gives found / copied / already-there counts
 - the player's own S3, WebDAV, Google Drive and OneDrive backends are unchanged
-
-## Unreleased
-
-- `DELETE /internal/accounts/{account}/saves` erases an account: every backup (pinned, retired and
-  deleted versions too), the stored storage credential, and the saves, storage and audit rows.
-  Fails with 503, index intact, while bytes on OpenPak storage survive; bytes on the player's own
-  storage are deleted when it answers. Called by the website's erasure finaliser.
 
 ## v0.5.0 — 2026-11-03
 

@@ -6,6 +6,9 @@
 //	SAVES_INTERNAL_KEY     shared secret for /internal/* callers (website, adapter); required
 //	SAVES_CREDENTIAL_KEY   seals players' storage credentials at rest; required. Change it only with
 //	                       `app rekey` (SAVES_CREDENTIAL_KEY_OLD = the previous key), service stopped
+//	SAVES_BLOB_ENCRYPTION_KEY      optional 32-byte key (64 hex chars or base64) encrypting remote save blobs;
+//	                               unset derives a key from SAVES_CREDENTIAL_KEY
+//	SAVES_BLOB_ENCRYPTION_KEY_OLD  comma-separated previous blob encryption keys accepted during key rotation
 //	SAVES_LOCAL_DIR        legacy file directory, imported into Postgres at start and kept (default /app/data)
 //	SAVES_ALLOWANCE_BYTES  OpenPak-hosted bytes per account (default 1073741824, 1 GiB, alpha phase)
 //	SAVES_UPLOAD_HOST      console-facing blob hosts the adapter forwards here
@@ -93,9 +96,11 @@ func main() {
 	if len(credKey) < 32 {
 		log.Fatal("SAVES_CREDENTIAL_KEY must be at least 32 bytes")
 	}
+	blobKeys := loadBlobKeys([]byte(credKey))
 	svc := &service.Service{
 		Store: st, Local: local, Allowance: allowance,
 		CredentialKey: []byte(credKey),
+		BlobKeys:      blobKeys,
 		URLKey:        []byte(required("SAVES_INTERNAL_KEY")),
 		Providers: blob.Providers{
 			GoogleClientID: os.Getenv("SAVES_GOOGLE_CLIENT_ID"), GoogleClientSecret: os.Getenv("SAVES_GOOGLE_CLIENT_SECRET"),
@@ -191,4 +196,33 @@ func blobRetention(spec string) map[string]int {
 		}
 	}
 	return out
+}
+
+func loadBlobKeys(credKey []byte) blob.KeyRing {
+	var fallbacks [][]byte
+	for _, raw := range strings.Split(os.Getenv("SAVES_BLOB_ENCRYPTION_KEY_OLD"), ",") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		k, err := blob.ParseEncryptionKey(raw)
+		if err != nil {
+			log.Fatalf("SAVES_BLOB_ENCRYPTION_KEY_OLD: %v", err)
+		}
+		fallbacks = append(fallbacks, k)
+	}
+	defKey := blob.DeriveDefaultBlobKey(credKey)
+	if rawPrimary := strings.TrimSpace(os.Getenv("SAVES_BLOB_ENCRYPTION_KEY")); rawPrimary != "" {
+		primary, err := blob.ParseEncryptionKey(rawPrimary)
+		if err != nil {
+			log.Fatalf("SAVES_BLOB_ENCRYPTION_KEY: %v", err)
+		}
+		if len(defKey) > 0 {
+			fallbacks = append(fallbacks, defKey)
+		}
+		log.Printf("saves: blob encryption key id %s (configured)", blob.KeyID(primary))
+		return blob.KeyRing{Primary: primary, Fallbacks: fallbacks}
+	}
+	log.Printf("saves: blob encryption key id %s (derived from SAVES_CREDENTIAL_KEY)", blob.KeyID(defKey))
+	return blob.KeyRing{Primary: defKey, Fallbacks: fallbacks}
 }

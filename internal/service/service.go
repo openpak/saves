@@ -5,6 +5,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -15,17 +16,26 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"openpak/saves/internal/blob"
 	"openpak/saves/internal/store"
 )
 
+const maxPreVerifyBytes = 16 << 20
+
+type cachedBackend struct {
+	cfgHash [32]byte
+	b       blob.Backend
+}
+
 type Service struct {
 	Store         *store.Store
 	Local         blob.Backend
-	Allowance     int64  // bytes of Local per account
-	CredentialKey []byte // seals storage settings
+	Allowance     int64        // bytes of Local per account
+	CredentialKey []byte       // seals storage settings
+	BlobKeys      blob.KeyRing // AEAD keys for remote save blobs; empty Primary derives from CredentialKey
 	Providers     blob.Providers
 	URLKey        []byte // signs blob URLs the allowance backend hands out
 	// UploadHost and DownloadHost are the console-facing names the signed blob URLs carry;
@@ -34,6 +44,33 @@ type Service struct {
 	// BlobRetention is how many versions of a neutral blob each platform keeps ("default" for the rest).
 	BlobRetention map[string]int
 	BlobMax       int64 // largest neutral blob (icon + data) accepted, 0 = no limit
+
+	backendsMu sync.Mutex
+	backends   map[string]cachedBackend
+}
+
+// ShouldEncrypt reports whether blobs stored on backendKind receive server-side AEAD encryption.
+func ShouldEncrypt(backendKind string) bool {
+	return backendKind != "" && backendKind != blob.Local
+}
+
+func (s *Service) blobKeyRing() *blob.KeyRing {
+	if len(s.BlobKeys.Primary) > 0 {
+		return &s.BlobKeys
+	}
+	if def := blob.DeriveDefaultBlobKey(s.CredentialKey); len(def) > 0 {
+		return &blob.KeyRing{Primary: def, Fallbacks: s.BlobKeys.Fallbacks}
+	}
+	return &s.BlobKeys
+}
+
+// InvalidateBackend evicts any cached remote storage client for account.
+func (s *Service) InvalidateBackend(account string) {
+	s.backendsMu.Lock()
+	if s.backends != nil {
+		delete(s.backends, account)
+	}
+	s.backendsMu.Unlock()
 }
 
 // BackendFor is where an account writes new versions: its own storage when it has connected
@@ -80,10 +117,18 @@ func (s *Service) BackendAt(ctx context.Context, account string, loc store.Locat
 	return s.open(account, st, cfg)
 }
 
-// open builds a backend from settings and keeps its credential current: a provider that
-// replaces the refresh token gets the replacement sealed back into the same settings row,
-// and only while that row is still the one this backend was opened from.
+// open builds or returns a cached backend from settings and keeps its credential current: a
+// provider that replaces the refresh token gets the replacement sealed back into the same
+// settings row, and only while that row is still the one this backend was opened from.
 func (s *Service) open(account string, st *store.Settings, cfg blob.Config) (blob.Backend, error) {
+	cfgSum := sha256.Sum256(st.Config)
+	s.backendsMu.Lock()
+	if cached, ok := s.backends[account]; ok && cached.cfgHash == cfgSum {
+		s.backendsMu.Unlock()
+		return cached.b, nil
+	}
+	s.backendsMu.Unlock()
+
 	b, err := blob.NewBackend(cfg, s.Providers)
 	if err != nil {
 		return nil, err
@@ -101,9 +146,28 @@ func (s *Service) open(account string, st *store.Settings, cfg blob.Config) (blo
 				log.Printf("[saves] %s: the rotated credential was not stored (storage changed underneath?): %v", account, err)
 				return
 			}
+			prevSum := sha256.Sum256(seen)
+			newSum := sha256.Sum256(sealed)
 			seen = sealed
+			s.backendsMu.Lock()
+			if c, ok := s.backends[account]; ok && c.cfgHash == prevSum {
+				c.cfgHash = newSum
+				s.backends[account] = c
+			}
+			s.backendsMu.Unlock()
 		})
 	}
+	s.backendsMu.Lock()
+	if s.backends == nil {
+		s.backends = map[string]cachedBackend{}
+	}
+	// If two concurrent callers missed cache together, return the winner so cached folder/token state stays shared.
+	if cached, ok := s.backends[account]; ok && cached.cfgHash == cfgSum {
+		s.backendsMu.Unlock()
+		return cached.b, nil
+	}
+	s.backends[account] = cachedBackend{cfgHash: cfgSum, b: b}
+	s.backendsMu.Unlock()
 	return b, nil
 }
 
@@ -195,6 +259,7 @@ func (s *Service) Move(account string, toAllowance bool) {
 		version int64
 	}
 	var freed []source
+	copied := map[string]store.Part{}
 	for i, v := range vs {
 		src, err := s.BackendAt(ctx, account, v.Loc())
 		if err != nil {
@@ -207,13 +272,28 @@ func (s *Service) Move(account string, toAllowance bool) {
 				return
 			}
 		}
+		var movedParts []store.Part
 		for _, p := range v.Parts {
-			if err := copyVerified(ctx, src, dst, p.Key); err != nil {
+			if prev, ok := copied[p.Key]; ok {
+				movedParts = append(movedParts, applyMovedMetadata(p, prev))
+				continue
+			}
+			if existing, eerr := s.Store.PartAtLocation(ctx, p.Key, dstLoc); eerr == nil {
+				if verified, ok := s.verifyExistingAtDest(ctx, account, &v, dst, p, *existing); ok {
+					copied[p.Key] = verified
+					movedParts = append(movedParts, verified)
+					continue
+				}
+			}
+			mp, err := s.movePartVerified(ctx, account, &v, src, dst, dstLoc.Backend, p)
+			if err != nil {
 				fail(fmt.Errorf("version %d: %w", v.ID, err))
 				return
 			}
+			copied[p.Key] = mp
+			movedParts = append(movedParts, mp)
 		}
-		if err := s.Store.SetLocation(ctx, v.ID, dstLoc); err != nil {
+		if err := s.Store.SetLocationAndParts(ctx, v.ID, dstLoc, movedParts); err != nil {
 			fail(err)
 			return
 		}
@@ -240,35 +320,69 @@ func (s *Service) Move(account string, toAllowance bool) {
 	_ = s.Store.SetMoveState(ctx, account, fmt.Sprintf("done: %d versions", len(vs)))
 }
 
-// copyVerified copies one object and proves the copy: the destination is read back and
-// digested, because a matching length is not evidence and a save that silently differs is a
-// save lost. The price is reading every moved byte twice, which a migration can afford.
-func copyVerified(ctx context.Context, src, dst blob.Backend, key string) error {
-	rc, size, err := src.Get(ctx, key)
+func applyMovedMetadata(dstPart, metaSrc store.Part) store.Part {
+	out := dstPart
+	out.ContentSHA256 = metaSrc.ContentSHA256
+	out.EncScheme = metaSrc.EncScheme
+	out.EncKeyID = metaSrc.EncKeyID
+	out.CipherSize = metaSrc.CipherSize
+	out.CipherSHA256 = metaSrc.CipherSHA256
+	return out
+}
+
+func (s *Service) verifyExistingAtDest(ctx context.Context, account string, v *store.Version, dst blob.Backend, srcPart, existing store.Part) (store.Part, bool) {
+	if srcPart.Size != nil && (existing.Size == nil || *existing.Size != *srcPart.Size) {
+		return store.Part{}, false
+	}
+	if srcPart.ContentSHA256 != "" && existing.ContentSHA256 != srcPart.ContentSHA256 {
+		return store.Part{}, false
+	}
+	back, _, err := s.openPartWithBackend(ctx, dst, account, v, existing)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", key, err)
+		return store.Part{}, false
 	}
-	h := sha256.New()
-	err = dst.Put(ctx, key, io.TeeReader(rc, h), size)
-	rc.Close()
+	_, copyErr := io.Copy(io.Discard, back)
+	_ = back.Close()
+	if copyErr != nil {
+		return store.Part{}, false
+	}
+	return applyMovedMetadata(srcPart, existing), true
+}
+
+// movePartVerified verifies and decrypts one part from src, streams it to dst (encrypting
+// when dst is remote), reads the destination copy back to verify every byte and AEAD tag,
+// and returns the part metadata to record after the copy is proven.
+func (s *Service) movePartVerified(ctx context.Context, account string, v *store.Version, src, dst blob.Backend, dstKind string, p store.Part) (store.Part, error) {
+	rc, plainSize, err := s.openPartWithBackend(ctx, src, account, v, p)
 	if err != nil {
-		return fmt.Errorf("write %s: %w", key, err)
+		return store.Part{}, fmt.Errorf("read %s: %w", p.Key, err)
 	}
-	back, got, err := dst.Get(ctx, key)
+	pw, putErr := s.PutPart(ctx, dst, dstKind, &p, rc, plainSize)
+	_ = rc.Close()
+	if putErr != nil {
+		return store.Part{}, fmt.Errorf("write %s: %w", p.Key, putErr)
+	}
+	verifyPart := p
+	ps := pw.PlainSize
+	verifyPart.Size = &ps
+	verifyPart.ContentSHA256 = pw.ContentSHA256
+	verifyPart.EncScheme = pw.EncScheme
+	verifyPart.EncKeyID = pw.EncKeyID
+	verifyPart.CipherSize = pw.CipherSize
+	verifyPart.CipherSHA256 = pw.CipherSHA256
+
+	back, _, err := s.openPartWithBackend(ctx, dst, account, v, verifyPart)
 	if err != nil {
-		return fmt.Errorf("read back %s: %w", key, err)
+		_ = dst.Delete(ctx, p.Key)
+		return store.Part{}, fmt.Errorf("read back %s: %w", p.Key, err)
 	}
-	g := sha256.New()
-	_, err = io.Copy(g, back)
-	back.Close()
-	if err != nil {
-		return fmt.Errorf("read back %s: %w", key, err)
+	_, copyErr := io.Copy(io.Discard, back)
+	_ = back.Close()
+	if copyErr != nil {
+		_ = dst.Delete(ctx, p.Key)
+		return store.Part{}, fmt.Errorf("read back %s: %w", p.Key, copyErr)
 	}
-	if (size >= 0 && got != size) || !hmac.Equal(g.Sum(nil), h.Sum(nil)) {
-		_ = dst.Delete(ctx, key)
-		return fmt.Errorf("%s: the copy does not match the original", key)
-	}
-	return nil
+	return verifyPart, nil
 }
 
 // Quota is the limit NewVersion reserves against: the allowance on the hosted backend, and
@@ -361,16 +475,139 @@ func (s *Service) VerifyBlobURL(method, path, expStr, sig string) (int64, bool) 
 	return id, true
 }
 
-// PutPart streams a body into a part on the allowance backend and records its size and
-// SHA-256. It is what the local blob PUT and the emulator upload both end in.
-func (s *Service) PutPart(ctx context.Context, b blob.Backend, p *store.Part, body io.Reader, size int64) (int64, string, error) {
+// PutPart streams a body into a part on b (encrypting remote backends under EncSchemeV1)
+// and returns the recorded sizes and SHA-256 integrity metadata.
+func (s *Service) PutPart(ctx context.Context, b blob.Backend, backendKind string, p *store.Part, body io.Reader, size int64) (store.PartWrite, error) {
+	if ShouldEncrypt(backendKind) {
+		er, err := blob.NewEncryptReader(body, s.blobKeyRing(), p.Key)
+		if err != nil {
+			return store.PartWrite{}, err
+		}
+		encSize := blob.EncryptedSize(size)
+		if err := b.Put(ctx, p.Key, er, encSize); err != nil {
+			return store.PartWrite{}, err
+		}
+		res, err := er.Result()
+		if err != nil {
+			return store.PartWrite{}, err
+		}
+		csz := res.CipherSize
+		return store.PartWrite{
+			PlainSize:     res.PlainSize,
+			Digest:        res.PlainSHA256,
+			ContentSHA256: res.PlainSHA256,
+			EncScheme:     res.Scheme,
+			EncKeyID:      res.KeyID,
+			CipherSize:    &csz,
+			CipherSHA256:  res.CipherSHA256,
+		}, nil
+	}
 	h := sha256.New()
 	cr := &countingReader{r: io.TeeReader(body, h)}
 	if err := b.Put(ctx, p.Key, cr, size); err != nil {
-		return 0, "", err
+		return store.PartWrite{}, err
 	}
 	digest := fmt.Sprintf("%x", h.Sum(nil))
-	return cr.n, digest, nil
+	return store.PartWrite{
+		PlainSize:     cr.n,
+		Digest:        digest,
+		ContentSHA256: digest,
+	}, nil
+}
+
+// OpenPart opens a part for account/version, decrypting it if encrypted and verifying AEAD tags,
+// ciphertext size/SHA-256, and plaintext size/SHA-256.
+func (s *Service) OpenPart(ctx context.Context, account string, v *store.Version, p store.Part) (io.ReadCloser, int64, error) {
+	b, err := s.BackendAt(ctx, account, v.Loc())
+	if err != nil {
+		return nil, 0, err
+	}
+	return s.openPartWithBackend(ctx, b, account, v, p)
+}
+
+func (s *Service) openPartWithBackend(ctx context.Context, b blob.Backend, account string, v *store.Version, p store.Part) (io.ReadCloser, int64, error) {
+	raw, rawSize, err := b.Get(ctx, p.Key)
+	if err != nil {
+		return nil, 0, err
+	}
+	reportTamper := func(terr error) {
+		if !errors.Is(terr, blob.ErrTampered) {
+			return
+		}
+		log.Printf("[saves] TAMPER DETECTED account=%s version=%d part=%d key=%s: %v", account, v.ID, p.ID, p.Key, terr)
+		s.Store.Audit(context.WithoutCancel(ctx), account, "tamper_detected", map[string]any{
+			"version_id": v.ID,
+			"part_id":    p.ID,
+			"key":        p.Key,
+			"reason":     terr.Error(),
+		})
+	}
+	if p.CipherSize != nil && rawSize >= 0 && rawSize != *p.CipherSize {
+		_ = raw.Close()
+		terr := fmt.Errorf("%w: ciphertext size %d != %d", blob.ErrTampered, rawSize, *p.CipherSize)
+		reportTamper(terr)
+		return nil, 0, terr
+	}
+
+	plainSHA := p.ContentSHA256
+	if plainSHA == "" && strings.HasPrefix(p.Digest, "sha256:") {
+		plainSHA = strings.TrimPrefix(p.Digest, "sha256:")
+	}
+	exp := blob.ExpectedIntegrity{
+		EncScheme:    p.EncScheme,
+		PlainSize:    p.Size,
+		PlainSHA256:  plainSHA,
+		CipherSize:   p.CipherSize,
+		CipherSHA256: p.CipherSHA256,
+	}
+	dr, err := blob.NewDecryptReader(raw, s.blobKeyRing(), p.Key, exp)
+	if err != nil {
+		_ = raw.Close()
+		reportTamper(err)
+		return nil, 0, err
+	}
+
+	outSize := int64(-1)
+	if p.Size != nil {
+		outSize = *p.Size
+	} else if p.EncScheme == "" {
+		outSize = rawSize
+	}
+	if outSize >= 0 && outSize <= maxPreVerifyBytes {
+		data, rerr := io.ReadAll(io.LimitReader(dr, maxPreVerifyBytes+1))
+		_ = raw.Close()
+		if rerr != nil {
+			reportTamper(rerr)
+			return nil, 0, rerr
+		}
+		if int64(len(data)) > maxPreVerifyBytes {
+			terr := fmt.Errorf("%w: decoded part exceeded expected bound", blob.ErrTampered)
+			reportTamper(terr)
+			return nil, 0, terr
+		}
+		return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
+	}
+	return &verifiedReadCloser{rc: raw, dr: dr, report: reportTamper}, outSize, nil
+}
+
+type verifiedReadCloser struct {
+	rc       io.ReadCloser
+	dr       io.Reader
+	report   func(error)
+	reported bool
+}
+
+func (v *verifiedReadCloser) Read(p []byte) (int, error) {
+	n, err := v.dr.Read(p)
+	if err != nil && !v.reported && errors.Is(err, blob.ErrTampered) {
+		v.reported = true
+		v.report(err)
+	}
+	return n, err
+}
+
+func (v *verifiedReadCloser) Close() error {
+	return v.rc.Close()
 }
 
 type countingReader struct {

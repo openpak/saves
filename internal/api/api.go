@@ -92,6 +92,8 @@ func failWith(w http.ResponseWriter, err error) {
 		jsonOut(w, http.StatusInsufficientStorage, map[string]any{"error": "quota_exceeded", "used": q.Used, "limit": q.Limit, "wanted": q.Wanted})
 	case errors.Is(err, store.ErrNotFound):
 		jsonErr(w, http.StatusNotFound, "not found")
+	case errors.Is(err, blob.ErrTampered):
+		jsonErr(w, http.StatusBadGateway, "save integrity verification failed: stored file was modified or corrupted")
 	default:
 		jsonErr(w, http.StatusBadGateway, err.Error())
 	}
@@ -213,50 +215,61 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, account string, 
 		jsonErr(w, http.StatusConflict, "this version has no content")
 		return
 	}
-	b, err := s.Svc.BackendAt(r.Context(), account, v.Loc())
-	if err != nil {
-		failWith(w, err)
-		return
-	}
-	w.Header().Set("X-Save-Version", strconv.Itoa(v.Number))
-	w.Header().Set("X-Save-Sha256", v.SHA256)
-	w.Header().Set("X-Save-Conflict", strconv.FormatBool(v.Conflict))
 	if len(v.Parts) > 1 {
-		s.streamZip(w, r, b, v)
+		s.streamZip(w, r, account, v)
 		return
 	}
-	rc, size, err := b.Get(r.Context(), v.Parts[0].Key)
+	rc, size, err := s.Svc.OpenPart(r.Context(), account, v, v.Parts[0])
 	if err != nil {
 		failWith(w, err)
 		return
 	}
 	defer rc.Close()
+	w.Header().Set("X-Save-Version", strconv.Itoa(v.Number))
+	w.Header().Set("X-Save-Sha256", v.SHA256)
+	w.Header().Set("X-Save-Conflict", strconv.FormatBool(v.Conflict))
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if size >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	}
 	_, _ = io.Copy(w, rc)
 }
 
-// streamZip is how a console backup leaves whole: one entry per component, named by the index
-// the console gave it, stored rather than deflated because those bytes arrive encrypted and do
-// not compress. The parts are read as they are written out, so nothing is staged on disk;
-// a backend that fails mid-way can only truncate the zip and say so in the log.
-func (s *Server) streamZip(w http.ResponseWriter, r *http.Request, b blob.Backend, v *store.Version) {
+// streamZip opens and verifies every component before sending headers so any tampered or
+// missing chunk fails cleanly with HTTP 502 instead of emitting a truncated zip.
+func (s *Server) streamZip(w http.ResponseWriter, r *http.Request, account string, v *store.Version) {
+	type openedPart struct {
+		p  store.Part
+		rc io.ReadCloser
+	}
+	opened := make([]openedPart, 0, len(v.Parts))
+	defer func() {
+		for _, o := range opened {
+			_ = o.rc.Close()
+		}
+	}()
+	for _, p := range v.Parts {
+		rc, _, err := s.Svc.OpenPart(r.Context(), account, v, p)
+		if err != nil {
+			log.Printf("[saves] export version %d part %d: %v", v.ID, p.ID, err)
+			failWith(w, err)
+			return
+		}
+		opened = append(opened, openedPart{p: p, rc: rc})
+	}
+	w.Header().Set("X-Save-Version", strconv.Itoa(v.Number))
+	w.Header().Set("X-Save-Sha256", v.SHA256)
+	w.Header().Set("X-Save-Conflict", strconv.FormatBool(v.Conflict))
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fmt.Sprintf("save-v%d.zip", v.Number)))
 	zw := zip.NewWriter(w)
-	for _, p := range v.Parts {
-		rc, _, err := b.Get(r.Context(), p.Key)
-		if err != nil {
-			log.Printf("[saves] export version %d part %d: %v", v.ID, p.ID, err)
-			return
-		}
-		f, err := zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("%06d-%s.bin", p.Index, p.Kind), Method: zip.Store, Modified: v.CreatedAt})
+	for _, o := range opened {
+		f, err := zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("%06d-%s.bin", o.p.Index, o.p.Kind), Method: zip.Store, Modified: v.CreatedAt})
 		if err == nil {
-			_, err = io.Copy(f, rc)
+			_, err = io.Copy(f, o.rc)
 		}
-		rc.Close()
 		if err != nil {
-			log.Printf("[saves] export version %d part %d: %v", v.ID, p.ID, err)
+			log.Printf("[saves] export version %d part %d: %v", v.ID, o.p.ID, err)
 			return
 		}
 	}
@@ -517,6 +530,7 @@ func (s *Server) storeTested(w http.ResponseWriter, r *http.Request, account str
 		failWith(w, err)
 		return
 	}
+	s.Svc.InvalidateBackend(account)
 	_ = s.Svc.Store.SetTestResult(ctx, account, true, warning)
 	s.Svc.Store.Audit(ctx, account, "storage_connect", cfg.Describe())
 	v, _ := s.storageView(ctx, account)
@@ -567,6 +581,7 @@ func (s *Server) deleteStorage(w http.ResponseWriter, r *http.Request) {
 		failWith(w, err)
 		return
 	}
+	s.Svc.InvalidateBackend(account)
 	s.Svc.Store.Audit(r.Context(), account, "storage_disconnect", nil)
 	w.WriteHeader(http.StatusNoContent)
 }

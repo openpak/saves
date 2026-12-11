@@ -700,7 +700,7 @@ func (s *Server) startUpload(ctx context.Context, w http.ResponseWriter, r *http
 		}
 	}
 	for _, p := range mirror {
-		if _, err := s.Svc.Store.AddSharedPart(ctx, v.ID, p.Index, p.Kind, p.Key, p.Size, p.Digest); err != nil {
+		if _, err := s.Svc.Store.AddSharedPart(ctx, v.ID, p); err != nil {
 			nintendoErr(w, http.StatusInternalServerError, "internal_server_error", "Internal error", err.Error())
 			return
 		}
@@ -814,17 +814,34 @@ func (s *Server) components(ctx context.Context, w http.ResponseWriter, r *http.
 			return
 		}
 		got, err := b.Stat(ctx, p.Key)
-		if err != nil || (in.Size != 0 && got != in.Size) {
-			log.Printf("[scsi] component %d finish_upload: stored %d bytes, console says %d (%v)", p.ID, got, in.Size, err)
-			nintendoErr(w, http.StatusConflict, "upload_incomplete", "Upload incomplete", "the uploaded size does not match")
-			return
+		if p.EncScheme != "" {
+			if err != nil || p.CipherSize == nil || got != *p.CipherSize || (in.Size != 0 && (p.Size == nil || *p.Size != in.Size)) {
+				log.Printf("[scsi] component %d finish_upload: stored %d bytes (want cipher %s, plain %s), console says %d (%v)",
+					p.ID, got, fmtPtrInt64(p.CipherSize), fmtPtrInt64(p.Size), in.Size, err)
+				nintendoErr(w, http.StatusConflict, "upload_incomplete", "Upload incomplete", "the uploaded size does not match")
+				return
+			}
+			_ = s.Svc.Store.SetPartStatus(ctx, p.ID, store.Fixed, p.Size, in.Digest)
+		} else {
+			if err != nil || (in.Size != 0 && got != in.Size) {
+				log.Printf("[scsi] component %d finish_upload: stored %d bytes, console says %d (%v)", p.ID, got, in.Size, err)
+				nintendoErr(w, http.StatusConflict, "upload_incomplete", "Upload incomplete", "the uploaded size does not match")
+				return
+			}
+			_ = s.Svc.Store.SetPartStatus(ctx, p.ID, store.Fixed, &got, in.Digest)
 		}
-		_ = s.Svc.Store.SetPartStatus(ctx, p.ID, store.Fixed, &got, in.Digest)
 		p, _ = s.Svc.Store.Part(ctx, p.ID)
 		out(w, 200, map[string]any{"component_file": componentOf(*p)})
 	default:
 		nintendoErr(w, http.StatusNotFound, "resource_is_not_found", "Specified resource is not found", "Resource is not found")
 	}
+}
+
+func fmtPtrInt64(p *int64) string {
+	if p == nil {
+		return "<nil>"
+	}
+	return strconv.FormatInt(*p, 10)
 }
 
 // writable makes a part safe to write to. A delta's unchanged chunk shares the previous
@@ -840,12 +857,14 @@ func (s *Server) writable(ctx context.Context, c caller, v *store.Version, sv *s
 // putURL and getURL are where the bytes go and come from: the player's own bucket when it
 // presigns, else the allowance blob hosts with an OpenPak-signed URL.
 func (s *Server) putURL(ctx context.Context, c caller, v *store.Version, p *store.Part) string {
-	if b, err := s.Svc.BackendAt(ctx, c.account, v.Loc()); err == nil {
-		if ps, ok := b.(blob.Presigner); ok {
-			if u, err := ps.PresignPut(ctx, p.Key, urlTTL); err == nil {
-				return u
-			} else {
-				log.Printf("[scsi] presign put: %v", err)
+	if !service.ShouldEncrypt(v.Backend) {
+		if b, err := s.Svc.BackendAt(ctx, c.account, v.Loc()); err == nil {
+			if ps, ok := b.(blob.Presigner); ok {
+				if u, err := ps.PresignPut(ctx, p.Key, urlTTL); err == nil {
+					return u
+				} else {
+					log.Printf("[scsi] presign put: %v", err)
+				}
 			}
 		}
 	}
@@ -853,11 +872,13 @@ func (s *Server) putURL(ctx context.Context, c caller, v *store.Version, p *stor
 }
 
 func (s *Server) getURL(ctx context.Context, b blob.Backend, v *store.Version, partID int64) string {
-	if ps, ok := b.(blob.Presigner); ok {
-		for _, p := range v.Parts {
-			if p.ID == partID {
-				if u, err := ps.PresignGet(ctx, p.Key, urlTTL); err == nil {
-					return u
+	if !service.ShouldEncrypt(v.Backend) {
+		if ps, ok := b.(blob.Presigner); ok {
+			for _, p := range v.Parts {
+				if p.ID == partID {
+					if u, err := ps.PresignGet(ctx, p.Key, urlTTL); err == nil {
+						return u
+					}
 				}
 			}
 		}
@@ -926,16 +947,19 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "archive is fixed", http.StatusConflict)
 		return
 	}
-	err = s.Svc.Store.WritePart(ctx, p.ID, s.Svc.Quota(v.Backend), func(room int64) (int64, string, error) {
+	err = s.Svc.Store.WritePart(ctx, p.ID, s.Svc.Quota(v.Backend), func(room int64) (store.PartWrite, error) {
 		body := io.Reader(r.Body)
 		if room >= 0 {
 			if r.ContentLength > room {
-				return 0, "", store.ErrQuota{Used: s.Svc.Allowance - room, Limit: s.Svc.Allowance, Wanted: r.ContentLength}
+				return store.PartWrite{}, store.ErrQuota{Used: s.Svc.Allowance - room, Limit: s.Svc.Allowance, Wanted: r.ContentLength}
 			}
 			body = &allowanceReader{Reader: body, left: room}
 		}
-		n, digest, err := s.Svc.PutPart(ctx, b, p, body, r.ContentLength)
-		return n, "sha256:" + digest, err
+		pw, err := s.Svc.PutPart(ctx, b, v.Backend, p, body, r.ContentLength)
+		if err == nil {
+			pw.Digest = "sha256:" + pw.ContentSHA256
+		}
+		return pw, err
 	})
 	if err != nil {
 		log.Printf("[scsi] blob put part=%d: %v", p.ID, err)
@@ -978,19 +1002,26 @@ func (s *Server) getBlob(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	b, _, _, err := s.blobBackend(r, p)
+	_, v, acct, err := s.blobBackend(r, p)
 	if err != nil {
 		http.Error(w, "storage unavailable", http.StatusBadGateway)
 		return
 	}
-	rc, size, err := b.Get(r.Context(), p.Key)
+	rc, size, err := s.Svc.OpenPart(r.Context(), acct, v, *p)
 	if err != nil {
+		if errors.Is(err, blob.ErrTampered) {
+			log.Printf("[scsi] blob get part=%d: %v", p.ID, err)
+			http.Error(w, "integrity check failed", http.StatusBadGateway)
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
 	defer rc.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if size >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	}
 	_, _ = io.Copy(w, rc)
 }
 

@@ -102,14 +102,14 @@ func TestFlow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n, digest, err := svc.PutPart(ctx, local, p, strings.NewReader(body), int64(len(body)))
+		pw, err := svc.PutPart(ctx, local, blob.Local, p, strings.NewReader(body), int64(len(body)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := st.SetPartStatus(ctx, p.ID, store.Fixed, &n, digest); err != nil {
+		if err := st.SetPartStatus(ctx, p.ID, store.Fixed, &pw.PlainSize, pw.Digest); err != nil {
 			t.Fatal(err)
 		}
-		live, _, err := st.Finish(ctx, v.ID, digest)
+		live, _, err := st.Finish(ctx, v.ID, pw.Digest)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -393,11 +393,11 @@ func TestFlow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n, digest, err := svc.PutPart(ctx, local, p, strings.NewReader(part.body), int64(len(part.body)))
+		pw, err := svc.PutPart(ctx, local, blob.Local, p, strings.NewReader(part.body), int64(len(part.body)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := st.SetPartStatus(ctx, p.ID, store.Fixed, &n, digest); err != nil {
+		if err := st.SetPartStatus(ctx, p.ID, store.Fixed, &pw.PlainSize, pw.Digest); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -617,12 +617,12 @@ func TestConsoleListOnlyConsoleArchives(t *testing.T) {
 			t.Fatal(err)
 		}
 		p, _ := st.AddPart(ctx, v.ID, 0, "save", service.Key(acct, "switch", title, v.ID, 0))
-		n, digest, err := svc.PutPart(ctx, local, p, strings.NewReader("zip-bytes"), 9)
+		pw, err := svc.PutPart(ctx, local, blob.Local, p, strings.NewReader("zip-bytes"), 9)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = st.SetPartStatus(ctx, p.ID, store.Fixed, &n, digest)
-		if emu, _, err = st.Finish(ctx, v.ID, digest); err != nil {
+		_ = st.SetPartStatus(ctx, p.ID, store.Fixed, &pw.PlainSize, pw.Digest)
+		if emu, _, err = st.Finish(ctx, v.ID, pw.Digest); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -825,12 +825,12 @@ func TestPurgeRetired(t *testing.T) {
 			t.Fatal(err)
 		}
 		p, _ := st.AddPart(ctx, v.ID, 0, "save", service.Key(acct, "switch", title, v.ID, 0))
-		n, digest, err := svc.PutPart(ctx, local, p, strings.NewReader("data"), 4)
+		pw, err := svc.PutPart(ctx, local, blob.Local, p, strings.NewReader("data"), 4)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = st.SetPartStatus(ctx, p.ID, store.Fixed, &n, digest)
-		live, _, err := st.Finish(ctx, v.ID, digest)
+		_ = st.SetPartStatus(ctx, p.ID, store.Fixed, &pw.PlainSize, pw.Digest)
+		live, _, err := st.Finish(ctx, v.ID, pw.Digest)
 		if err != nil {
 			t.Fatal(err)
 		}

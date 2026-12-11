@@ -1,13 +1,17 @@
 package blob
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/net/webdav"
@@ -179,6 +183,291 @@ func TestGoogleDriveBackend(t *testing.T) {
 	}
 	if _, err := (Providers{}).AuthURL(KindOneDrive, "https://openpak.org/cb", "st"); err == nil {
 		t.Fatal("an unconfigured provider must not produce a consent URL")
+	}
+}
+
+func TestGoogleDriveResumableConcurrencyAndRecovery(t *testing.T) {
+	oldLimit, oldChunk := driveMultipartLimit, driveChunkSize
+	driveMultipartLimit = 64
+	driveChunkSize = 32
+	defer func() { driveMultipartLimit, driveChunkSize = oldLimit, oldChunk }()
+
+	var mu sync.Mutex
+	var folderCreates atomic.Int32
+	var refreshCount atomic.Int32
+	activeToken := "at-1"
+	folderID := "folder-1"
+	files := map[string]map[string]any{}
+	sessions := map[string]struct {
+		fileID string
+		name   string
+		parent string
+		buf    []byte
+		ranges []string
+	}{}
+	nextSeq := 0
+	var seenRanges []string
+	force404NextCreate := false
+	force401Next := false
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		n := refreshCount.Add(1)
+		mu.Lock()
+		activeToken = fmt.Sprintf("at-%d", n)
+		tok := activeToken
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": tok, "expires_in": 3600})
+	})
+
+	checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
+		mu.Lock()
+		tok := activeToken
+		expireOnce := force401Next
+		if expireOnce {
+			force401Next = false
+		}
+		mu.Unlock()
+		if expireOnce || r.Header.Get("Authorization") != "Bearer "+tok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+
+	mux.HandleFunc("GET /drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		q := r.URL.Query().Get("q")
+		mu.Lock()
+		defer mu.Unlock()
+		var out []map[string]any
+		for id, f := range files {
+			if f["trashed"] == true {
+				continue
+			}
+			name := f["name"].(string)
+			if strings.Contains(q, "name = '"+name+"'") {
+				if strings.Contains(q, "in parents") && !strings.Contains(q, "'"+f["parent"].(string)+"' in parents") {
+					continue
+				}
+				out = append(out, map[string]any{"id": id, "name": name, "size": f["size"]})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": out})
+	})
+
+	mux.HandleFunc("POST /drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		var meta map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&meta)
+		n := folderCreates.Add(1)
+		id := fmt.Sprintf("folder-%d", n)
+		mu.Lock()
+		folderID = id
+		files[id] = map[string]any{"name": meta["name"], "parent": "", "size": "0"}
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
+	})
+
+	startSession := func(w http.ResponseWriter, r *http.Request, existingID string) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.URL.Query().Get("uploadType") != "resumable" {
+			http.Error(w, "expected resumable", http.StatusBadRequest)
+			return
+		}
+		var meta map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&meta)
+
+		mu.Lock()
+		if existingID == "" && force404NextCreate {
+			force404NextCreate = false
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fid := existingID
+		parent := ""
+		if fid == "" {
+			parents, _ := meta["parents"].([]any)
+			if len(parents) > 0 {
+				parent, _ = parents[0].(string)
+			}
+			if files[parent] == nil {
+				mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			nextSeq++
+			fid = fmt.Sprintf("file-%d", nextSeq)
+		} else if existing := files[fid]; existing != nil {
+			parent, _ = existing["parent"].(string)
+		}
+		nextSeq++
+		sid := fmt.Sprintf("sess-%d", nextSeq)
+		name, _ := meta["name"].(string)
+		sessions[sid] = struct {
+			fileID string
+			name   string
+			parent string
+			buf    []byte
+			ranges []string
+		}{fileID: fid, name: name, parent: parent}
+		mu.Unlock()
+
+		w.Header().Set("Location", "/upload-session/"+sid)
+		w.WriteHeader(http.StatusOK)
+	}
+
+	mux.HandleFunc("POST /upload/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
+		startSession(w, r, "")
+	})
+	mux.HandleFunc("PATCH /upload/drive/v3/files/{id}", func(w http.ResponseWriter, r *http.Request) {
+		startSession(w, r, r.PathValue("id"))
+	})
+
+	mux.HandleFunc("PUT /upload-session/{sid}", func(w http.ResponseWriter, r *http.Request) {
+		sid := r.PathValue("sid")
+		chunk, _ := io.ReadAll(r.Body)
+		cr := r.Header.Get("Content-Range")
+		mu.Lock()
+		defer mu.Unlock()
+		s, ok := sessions[sid]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		s.ranges = append(s.ranges, cr)
+		seenRanges = append(seenRanges, cr)
+		s.buf = append(s.buf, chunk...)
+		sessions[sid] = s
+		if strings.HasSuffix(cr, "/*") {
+			w.WriteHeader(http.StatusPermanentRedirect)
+			return
+		}
+		// Finalize if this reaches declared total (bytes a-b/total or bytes */0).
+		slash := strings.LastIndexByte(cr, '/')
+		total, _ := strconv.ParseInt(cr[slash+1:], 10, 64)
+		if int64(len(s.buf)) < total {
+			w.WriteHeader(http.StatusPermanentRedirect)
+			return
+		}
+		files[s.fileID] = map[string]any{
+			"name":   s.name,
+			"parent": s.parent,
+			"size":   strconv.Itoa(len(s.buf)),
+			"body":   append([]byte(nil), s.buf...),
+		}
+		delete(sessions, sid)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": s.fileID})
+	})
+
+	mux.HandleFunc("GET /drive/v3/files/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		mu.Lock()
+		f := files[r.PathValue("id")]
+		mu.Unlock()
+		if f == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write(f["body"].([]byte))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	oldToken, oldAPI := GoogleTokenURL, GoogleAPI
+	GoogleTokenURL, GoogleAPI = srv.URL+"/token", srv.URL
+	defer func() { GoogleTokenURL, GoogleAPI = oldToken, oldAPI }()
+
+	b, err := NewBackend(Config{
+		Kind:  KindGoogle,
+		OAuth: &OAuthConfig{Provider: KindGoogle, RefreshToken: "rt-1"},
+	}, Providers{GoogleClientID: "id", GoogleClientSecret: "sec"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ob := b.(*oauthBackend)
+	ctx := context.Background()
+
+	// Concurrent folder lookups/creation only create one "OpenPak saves" folder.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, ferr := ob.driveFolder(ctx); ferr != nil {
+				t.Errorf("concurrent driveFolder: %v", ferr)
+			}
+		}()
+	}
+	wg.Wait()
+	if folderCreates.Load() != 1 {
+		t.Fatalf("expected 1 folder create under concurrency, got %d", folderCreates.Load())
+	}
+
+	// Resumable upload > multipart limit with unknown total length (-1).
+	payload := testData(70)
+	key := "acct/switch/title/1/0/10"
+	if err := b.Put(ctx, key, &trickleReader{data: payload, step: 19}, -1); err != nil {
+		t.Fatalf("resumable unknown size put: %v", err)
+	}
+	wantRanges := []string{"bytes 0-31/*", "bytes 32-63/*", "bytes 64-69/70"}
+	mu.Lock()
+	gotRanges := append([]string(nil), seenRanges...)
+	seenRanges = nil
+	mu.Unlock()
+	if strings.Join(gotRanges, ",") != strings.Join(wantRanges, ",") {
+		t.Fatalf("resumable ranges = %v, want %v", gotRanges, wantRanges)
+	}
+	rc, _, err := b.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatal("resumable unknown-size readback mismatch")
+	}
+
+	// Overwrite with exact multiple of chunk size (known length 64 -> >4 chunks of 16; wait driveChunkSize=32, limit=64, test 65 vs unknown exact 64).
+	payload64 := testData(64)
+	if err := b.Put(ctx, key, bytes.NewReader(payload64), -1); err != nil {
+		t.Fatalf("resumable exact 2-chunk overwrite: %v", err)
+	}
+	rc, _, err = b.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ = io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(got, payload64) {
+		t.Fatal("resumable exact-multiple overwrite mismatch")
+	}
+
+	// 401 refresh retry + 404 cached folder recovery on resumable create.
+	mu.Lock()
+	files[folderID]["trashed"] = true
+	force401Next = true
+	force404NextCreate = true
+	mu.Unlock()
+	key2 := "acct/switch/title/1/0/11"
+	payload2 := testData(80)
+	if err := b.Put(ctx, key2, bytes.NewReader(payload2), int64(len(payload2))); err != nil {
+		t.Fatalf("resumable 401+404 recovery: %v", err)
+	}
+	if refreshCount.Load() < 2 {
+		t.Fatalf("expected >= 2 token refreshes after 401, got %d", refreshCount.Load())
+	}
+	if folderCreates.Load() != 2 {
+		t.Fatalf("expected folder recreate after cached 404, got %d", folderCreates.Load())
 	}
 }
 

@@ -49,11 +49,11 @@ func TestIslandRecoveryPermissions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n, digest, err := svc.PutPart(ctx, local, p, strings.NewReader("fixture"), 7)
+		pw, err := svc.PutPart(ctx, local, blob.Local, p, strings.NewReader("fixture"), 7)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := st.SetPartStatus(ctx, p.ID, store.Fixed, &n, digest); err != nil {
+		if err := st.SetPartStatus(ctx, p.ID, store.Fixed, &pw.PlainSize, pw.Digest); err != nil {
 			t.Fatal(err)
 		}
 		if status != store.Uploading {

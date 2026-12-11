@@ -167,6 +167,7 @@ type oauthBackend struct {
 	cfg      OAuthConfig
 	p        Providers
 	mu       sync.Mutex
+	folderMu sync.Mutex
 	access   string
 	expires  time.Time
 	rotated  func(OAuthConfig)
@@ -224,7 +225,48 @@ func (o *oauthBackend) token(ctx context.Context) (string, error) {
 	return o.access, nil
 }
 
+func (o *oauthBackend) invalidateToken() {
+	o.mu.Lock()
+	o.access = ""
+	o.expires = time.Time{}
+	o.mu.Unlock()
+}
+
+func (o *oauthBackend) invalidateFolder(id string) {
+	o.mu.Lock()
+	if id == "" || o.folderID == id {
+		o.folderID = ""
+	}
+	o.mu.Unlock()
+}
+
 func (o *oauthBackend) req(ctx context.Context, method, target string, body io.Reader, size int64) (*http.Response, error) {
+	resp, err := o.reqOnce(ctx, method, target, body, size, "")
+	if err != nil || resp.StatusCode != http.StatusUnauthorized || body != nil {
+		return resp, err
+	}
+	resp.Body.Close()
+	o.invalidateToken()
+	return o.reqOnce(ctx, method, target, nil, 0, "")
+}
+
+func (o *oauthBackend) reqBytes(ctx context.Context, method, target string, body []byte, contentType string) (*http.Response, error) {
+	makeBody := func() io.Reader {
+		if body == nil {
+			return nil
+		}
+		return bytes.NewReader(body)
+	}
+	resp, err := o.reqOnce(ctx, method, target, makeBody(), int64(len(body)), contentType)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		return resp, err
+	}
+	resp.Body.Close()
+	o.invalidateToken()
+	return o.reqOnce(ctx, method, target, makeBody(), int64(len(body)), contentType)
+}
+
+func (o *oauthBackend) reqOnce(ctx context.Context, method, target string, body io.Reader, size int64, contentType string) (*http.Response, error) {
 	access, err := o.token(ctx)
 	if err != nil {
 		return nil, err
@@ -235,6 +277,9 @@ func (o *oauthBackend) req(ctx context.Context, method, target string, body io.R
 	}
 	if body != nil && size >= 0 {
 		req.ContentLength = size
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	req.Header.Set("Authorization", "Bearer "+access)
 	return oauthHTTPClient.Do(req)
@@ -276,6 +321,13 @@ func (o *oauthBackend) Stat(ctx context.Context, key string) (int64, error) {
 
 const driveFolderName = "OpenPak saves"
 
+var (
+	// driveMultipartLimit caps one-shot multipart uploads (Google's hard limit is 5 MB).
+	driveMultipartLimit int64 = 4 << 20
+	// driveChunkSize is the resumable upload chunk size (must be a multiple of 256 KiB).
+	driveChunkSize = 4 << 20
+)
+
 type driveFile struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -283,7 +335,13 @@ type driveFile struct {
 }
 
 func (o *oauthBackend) driveQuery(ctx context.Context, q string) ([]driveFile, error) {
-	v := url.Values{"q": {q}, "fields": {"files(id,name,size)"}, "spaces": {"drive"}, "pageSize": {"10"}}
+	v := url.Values{
+		"q":        {q},
+		"fields":   {"files(id,name,size)"},
+		"spaces":   {"drive"},
+		"orderBy":  {"modifiedTime desc"},
+		"pageSize": {"10"},
+	}
 	resp, err := o.req(ctx, http.MethodGet, GoogleAPI+"/drive/v3/files?"+v.Encode(), nil, 0)
 	if err != nil {
 		return nil, err
@@ -309,6 +367,16 @@ func (o *oauthBackend) driveFolder(ctx context.Context) (string, error) {
 	if id != "" {
 		return id, nil
 	}
+	o.folderMu.Lock()
+	defer o.folderMu.Unlock()
+
+	o.mu.Lock()
+	id = o.folderID
+	o.mu.Unlock()
+	if id != "" {
+		return id, nil
+	}
+
 	files, err := o.driveQuery(ctx, "name = "+driveQuote(driveFolderName)+" and mimeType = 'application/vnd.google-apps.folder' and trashed = false")
 	if err != nil {
 		return "", err
@@ -317,7 +385,7 @@ func (o *oauthBackend) driveFolder(ctx context.Context) (string, error) {
 		id = files[0].ID
 	} else {
 		body, _ := json.Marshal(map[string]any{"name": driveFolderName, "mimeType": "application/vnd.google-apps.folder"})
-		resp, err := o.req(ctx, http.MethodPost, GoogleAPI+"/drive/v3/files?fields=id", bytes.NewReader(body), int64(len(body)))
+		resp, err := o.reqBytes(ctx, http.MethodPost, GoogleAPI+"/drive/v3/files?fields=id", body, "application/json; charset=UTF-8")
 		if err != nil {
 			return "", err
 		}
@@ -352,8 +420,8 @@ func (o *oauthBackend) driveFind(ctx context.Context, key string) (*driveFile, e
 	return &files[0], nil
 }
 
-// drivePut uploads in one multipart request (metadata + bytes), replacing an existing file of
-// the same name so a retried upload never leaves two.
+// drivePut uploads small known-length objects via multipart upload and everything else
+// (above driveMultipartLimit or unknown length) via a Google Drive resumable upload session.
 func (o *oauthBackend) drivePut(ctx context.Context, key string, r io.Reader, size int64) error {
 	folder, err := o.driveFolder(ctx)
 	if err != nil {
@@ -363,55 +431,255 @@ func (o *oauthBackend) drivePut(ctx context.Context, key string, r io.Reader, si
 	if err != nil {
 		return err
 	}
+	if size >= 0 && size <= driveMultipartLimit {
+		return o.drivePutMultipart(ctx, folder, existing, key, r)
+	}
+	return o.drivePutResumable(ctx, folder, existing, key, r, size)
+}
+
+func (o *oauthBackend) drivePutMultipart(ctx context.Context, folder string, existing *driveFile, key string, r io.Reader) error {
+	access, err := o.token(ctx)
+	if err != nil {
+		return err
+	}
+	method, target := http.MethodPost, GoogleAPI+"/upload/drive/v3/files?uploadType=multipart&fields=id"
+	if existing != nil {
+		method, target = http.MethodPatch, GoogleAPI+"/upload/drive/v3/files/"+url.PathEscape(existing.ID)+"?uploadType=multipart&fields=id"
+	}
+
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
+	boundary := mw.Boundary()
+	req, err := http.NewRequestWithContext(ctx, method, target, pr)
+	if err != nil {
+		_ = pr.Close()
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+access)
+	req.Header.Set("Content-Type", "multipart/related; boundary="+boundary)
+
 	go func() {
 		meta := map[string]any{"name": key}
 		if existing == nil {
 			meta["parents"] = []string{folder}
 		}
 		mh := textproto.MIMEHeader{"Content-Type": {"application/json; charset=UTF-8"}}
-		part, err := mw.CreatePart(mh)
-		if err == nil {
-			err = json.NewEncoder(part).Encode(meta)
+		part, perr := mw.CreatePart(mh)
+		if perr == nil {
+			perr = json.NewEncoder(part).Encode(meta)
 		}
-		if err == nil {
+		if perr == nil {
 			var data io.Writer
-			data, err = mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/octet-stream"}})
-			if err == nil {
-				_, err = io.Copy(data, r)
+			data, perr = mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/octet-stream"}})
+			if perr == nil {
+				_, perr = io.Copy(data, r)
 			}
 		}
-		if err == nil {
-			err = mw.Close()
+		if perr == nil {
+			perr = mw.Close()
 		}
-		pw.CloseWithError(err)
+		_ = pw.CloseWithError(perr)
 	}()
-	method, target := http.MethodPost, GoogleAPI+"/upload/drive/v3/files?uploadType=multipart&fields=id"
-	if existing != nil {
-		method, target = http.MethodPatch, GoogleAPI+"/upload/drive/v3/files/"+url.PathEscape(existing.ID)+"?uploadType=multipart&fields=id"
-	}
-	req, err := http.NewRequestWithContext(ctx, method, target, pr)
-	if err != nil {
-		return err
-	}
-	access, err := o.token(ctx)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+access)
-	req.Header.Set("Content-Type", "multipart/related; boundary="+mw.Boundary())
+
 	resp, err := oauthHTTPClient.Do(req)
 	if err != nil {
+		_ = pr.CloseWithError(err)
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode == http.StatusNotFound && existing == nil {
+		o.invalidateFolder(folder)
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("drive upload: %s %s", resp.Status, strings.TrimSpace(string(msg)))
 	}
-	_ = size
 	return nil
+}
+
+func (o *oauthBackend) driveStartResumable(ctx context.Context, folder string, existing *driveFile, key string, size int64) (string, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		method, target := http.MethodPost, GoogleAPI+"/upload/drive/v3/files?uploadType=resumable&fields=id"
+		meta := map[string]any{"name": key}
+		if existing != nil {
+			method = http.MethodPatch
+			target = GoogleAPI + "/upload/drive/v3/files/" + url.PathEscape(existing.ID) + "?uploadType=resumable&fields=id"
+		} else {
+			meta["parents"] = []string{folder}
+		}
+		body, _ := json.Marshal(meta)
+		makeReq := func() (*http.Request, error) {
+			access, err := o.token(ctx)
+			if err != nil {
+				return nil, err
+			}
+			req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
+			if err != nil {
+				return nil, err
+			}
+			req.ContentLength = int64(len(body))
+			req.Header.Set("Authorization", "Bearer "+access)
+			req.Header.Set("Content-Type", "application/json; charset=UTF-8")
+			req.Header.Set("X-Upload-Content-Type", "application/octet-stream")
+			if size >= 0 {
+				req.Header.Set("X-Upload-Content-Length", strconv.FormatInt(size, 10))
+			}
+			return req, nil
+		}
+
+		req, err := makeReq()
+		if err != nil {
+			return "", err
+		}
+		resp, err := oauthHTTPClient.Do(req)
+		if err != nil {
+			return "", err
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			resp.Body.Close()
+			o.invalidateToken()
+			req, err = makeReq()
+			if err != nil {
+				return "", err
+			}
+			resp, err = oauthHTTPClient.Do(req)
+			if err != nil {
+				return "", err
+			}
+		}
+		loc := resp.Header.Get("Location")
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusNotFound && attempt == 0 {
+			if existing != nil {
+				existing = nil
+				continue
+			}
+			o.invalidateFolder(folder)
+			newFolder, ferr := o.driveFolder(ctx)
+			if ferr != nil {
+				return "", ferr
+			}
+			folder = newFolder
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("drive resumable init: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+		}
+		if loc == "" {
+			return "", errors.New("drive resumable init: missing Location header")
+		}
+		if parsed, err := url.Parse(loc); err == nil && !parsed.IsAbs() {
+			if base, berr := url.Parse(target); berr == nil {
+				loc = base.ResolveReference(parsed).String()
+			}
+		}
+		return loc, nil
+	}
+	return "", errors.New("drive resumable init: retry limit exceeded")
+}
+
+func (o *oauthBackend) drivePutResumable(ctx context.Context, folder string, existing *driveFile, key string, r io.Reader, size int64) error {
+	sessionURL, err := o.driveStartResumable(ctx, folder, existing, key, size)
+	if err != nil {
+		return err
+	}
+
+	chunkSize := driveChunkSize
+	if chunkSize <= 0 {
+		chunkSize = 4 << 20
+	}
+	buf := make([]byte, chunkSize+1)
+	var off int64
+	var carry byte
+	var hasCarry bool
+	var srcEOF bool
+
+	for {
+		var start int
+		if hasCarry {
+			buf[0] = carry
+			start = 1
+			hasCarry = false
+		}
+		var n int
+		if !srcEOF {
+			rn, eof, rerr := readAtMost(r, buf[start:])
+			if rerr != nil {
+				return rerr
+			}
+			n = start + rn
+			srcEOF = eof
+		} else {
+			n = start
+		}
+
+		isFinal := n <= chunkSize
+		sendLen := n
+		if !isFinal {
+			sendLen = chunkSize
+			carry = buf[chunkSize]
+			hasCarry = true
+		}
+
+		if size >= 0 && off+int64(sendLen) > size {
+			return fmt.Errorf("drive resumable upload: stream exceeded declared size %d", size)
+		}
+
+		var contentRange string
+		var payload []byte
+		if isFinal {
+			total := off + int64(sendLen)
+			if size >= 0 && total != size {
+				return fmt.Errorf("drive resumable upload: stream ended at %d bytes, expected %d", total, size)
+			}
+			if sendLen == 0 {
+				contentRange = fmt.Sprintf("bytes */%d", total)
+				payload = nil
+			} else {
+				contentRange = fmt.Sprintf("bytes %d-%d/%d", off, total-1, total)
+				payload = buf[:sendLen]
+			}
+		} else {
+			totalSpec := "*"
+			if size >= 0 {
+				totalSpec = strconv.FormatInt(size, 10)
+			}
+			contentRange = fmt.Sprintf("bytes %d-%d/%s", off, off+int64(sendLen)-1, totalSpec)
+			payload = buf[:sendLen]
+		}
+
+		var bodyReader io.Reader
+		if len(payload) > 0 {
+			bodyReader = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, sessionURL, bodyReader)
+		if err != nil {
+			return err
+		}
+		req.ContentLength = int64(len(payload))
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Content-Range", contentRange)
+
+		resp, err := oauthHTTPClient.Do(req)
+		if err != nil {
+			return err
+		}
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		resp.Body.Close()
+
+		if isFinal {
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+				return fmt.Errorf("drive resumable final chunk: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+			}
+			return nil
+		}
+		if resp.StatusCode != http.StatusPermanentRedirect {
+			return fmt.Errorf("drive resumable chunk: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+		}
+		off += int64(sendLen)
+	}
 }
 
 func (o *oauthBackend) driveGet(ctx context.Context, key string) (io.ReadCloser, int64, error) {

@@ -54,7 +54,12 @@ CREATE TABLE IF NOT EXISTS parts (
 	digest     text NOT NULL DEFAULT '',
 	key        text NOT NULL
 );
-ALTER TABLE parts ADD COLUMN IF NOT EXISTS shared boolean NOT NULL DEFAULT false;
+ALTER TABLE parts ADD COLUMN IF NOT EXISTS shared         boolean NOT NULL DEFAULT false;
+ALTER TABLE parts ADD COLUMN IF NOT EXISTS content_sha256 text    NOT NULL DEFAULT '';
+ALTER TABLE parts ADD COLUMN IF NOT EXISTS enc_scheme     text    NOT NULL DEFAULT '';
+ALTER TABLE parts ADD COLUMN IF NOT EXISTS enc_key_id     text    NOT NULL DEFAULT '';
+ALTER TABLE parts ADD COLUMN IF NOT EXISTS cipher_size    bigint;
+ALTER TABLE parts ADD COLUMN IF NOT EXISTS cipher_sha256  text    NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS parts_version ON parts(version_id);
 ` + blobSchema + `
 
@@ -149,18 +154,34 @@ type Version struct {
 func (v Version) Loc() Location { return Location{Backend: v.Backend, ID: v.Location} }
 
 type Part struct {
-	ID        int64
-	VersionID int64
-	Index     int
-	Kind      string
-	Status    string
-	Size      *int64
-	Digest    string
-	Key       string
+	ID            int64
+	VersionID     int64
+	Index         int
+	Kind          string
+	Status        string
+	Size          *int64
+	Digest        string
+	ContentSHA256 string
+	Key           string
+	EncScheme     string
+	EncKeyID      string
+	CipherSize    *int64
+	CipherSHA256  string
 	// Shared marks a pending part of a delta upload that still points at the previous
 	// archive's bytes (its blob key): the console has not re-uploaded that chunk, so at finish
 	// the part is the previous one, unchanged. Writing to it first gives it a key of its own.
 	Shared bool
+}
+
+// PartWrite describes the bytes and integrity/encryption metadata written to a part.
+type PartWrite struct {
+	PlainSize     int64
+	Digest        string
+	ContentSHA256 string
+	EncScheme     string
+	EncKeyID      string
+	CipherSize    *int64
+	CipherSHA256  string
 }
 
 type Settings struct {
@@ -293,40 +314,68 @@ func (s *Store) AddPart(ctx context.Context, versionID int64, idx int, kind, key
 	return p, err
 }
 
+const (
+	partSelectCols         = `id, version_id, idx, kind, status, size, digest, content_sha256, key, enc_scheme, enc_key_id, cipher_size, cipher_sha256, shared`
+	partSelectColsPrefixed = `p.id, p.version_id, p.idx, p.kind, p.status, p.size, p.digest, p.content_sha256, p.key, p.enc_scheme, p.enc_key_id, p.cipher_size, p.cipher_sha256, p.shared`
+)
+
+func scanPart(scan func(dest ...any) error) (Part, error) {
+	var p Part
+	var size, cipherSize sql.NullInt64
+	err := scan(&p.ID, &p.VersionID, &p.Index, &p.Kind, &p.Status, &size, &p.Digest, &p.ContentSHA256, &p.Key, &p.EncScheme, &p.EncKeyID, &cipherSize, &p.CipherSHA256, &p.Shared)
+	if size.Valid {
+		p.Size = &size.Int64
+	}
+	if cipherSize.Valid {
+		p.CipherSize = &cipherSize.Int64
+	}
+	return p, err
+}
+
 // AddSharedPart adds a pending part that points at an existing blob (a delta upload's
-// unchanged chunk): same key, size and digest as the previous archive's part. The blob stays
-// in use for as long as this version does (KeyInUse), so the previous archive can be pruned or
-// deleted while the delta is still uploading.
-func (s *Store) AddSharedPart(ctx context.Context, versionID int64, idx int, kind, key string, size *int64, digest string) (*Part, error) {
-	p := &Part{VersionID: versionID, Index: idx, Kind: kind, Status: Pending, Key: key, Size: size, Digest: digest, Shared: true}
-	err := s.db.QueryRowContext(ctx, `INSERT INTO parts (version_id, idx, kind, status, key, size, digest, shared) VALUES ($1,$2,$3,'pending',$4,$5,$6,true) RETURNING id`,
-		versionID, idx, kind, key, size, digest).Scan(&p.ID)
+// unchanged chunk): same key, size, digest, and encryption metadata as the previous archive's part.
+// The blob stays in use for as long as this version does (KeyInUse), so the previous archive can
+// be pruned or deleted while the delta is still uploading.
+func (s *Store) AddSharedPart(ctx context.Context, versionID int64, src Part) (*Part, error) {
+	p := &Part{
+		VersionID:     versionID,
+		Index:         src.Index,
+		Kind:          src.Kind,
+		Status:        Pending,
+		Key:           src.Key,
+		Size:          src.Size,
+		Digest:        src.Digest,
+		ContentSHA256: src.ContentSHA256,
+		EncScheme:     src.EncScheme,
+		EncKeyID:      src.EncKeyID,
+		CipherSize:    src.CipherSize,
+		CipherSHA256:  src.CipherSHA256,
+		Shared:        true,
+	}
+	err := s.db.QueryRowContext(ctx, `INSERT INTO parts (version_id, idx, kind, status, key, size, digest, content_sha256, enc_scheme, enc_key_id, cipher_size, cipher_sha256, shared)
+		VALUES ($1,$2,$3,'pending',$4,$5,$6,$7,$8,$9,$10,$11,true) RETURNING id`,
+		versionID, src.Index, src.Kind, src.Key, src.Size, src.Digest, src.ContentSHA256, src.EncScheme, src.EncKeyID, src.CipherSize, src.CipherSHA256).Scan(&p.ID)
 	return p, err
 }
 
 // RekeyPart gives a shared part a blob key of its own before anything is written to it, and
-// forgets the size and digest it had borrowed.
+// forgets the size, digest, and encryption metadata it had borrowed.
 func (s *Store) RekeyPart(ctx context.Context, p *Part, key string) error {
 	p.Key = fmt.Sprintf("%s/%d", key, p.ID)
-	if _, err := s.db.ExecContext(ctx, `UPDATE parts SET key=$2, shared=false, size=NULL, digest='' WHERE id=$1`, p.ID, p.Key); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE parts SET key=$2, shared=false, size=NULL, digest='', content_sha256='', enc_scheme='', enc_key_id='', cipher_size=NULL, cipher_sha256='' WHERE id=$1`, p.ID, p.Key); err != nil {
 		return err
 	}
 	p.Shared, p.Size, p.Digest = false, nil, ""
+	p.ContentSHA256, p.EncScheme, p.EncKeyID, p.CipherSize, p.CipherSHA256 = "", "", "", nil, ""
 	return nil
 }
 
 func (s *Store) Part(ctx context.Context, id int64) (*Part, error) {
-	p := &Part{}
-	var size sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT id, version_id, idx, kind, status, size, digest, key, shared FROM parts WHERE id=$1`, id).
-		Scan(&p.ID, &p.VersionID, &p.Index, &p.Kind, &p.Status, &size, &p.Digest, &p.Key, &p.Shared)
+	p, err := scanPart(s.db.QueryRowContext(ctx, `SELECT `+partSelectCols+` FROM parts WHERE id=$1`, id).Scan)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound
 	}
-	if size.Valid {
-		p.Size = &size.Int64
-	}
-	return p, err
+	return &p, err
 }
 
 func (s *Store) SetPartStatus(ctx context.Context, id int64, status string, size *int64, digest string) error {
@@ -337,7 +386,7 @@ func (s *Store) SetPartStatus(ctx context.Context, id int64, status string, size
 // WritePart serializes allowance writes with uploads, completion and deletion for this
 // account. The writer gets the bytes available for this component, including any bytes
 // it replaces. Holding the lock through the write also bounds chunked HTTP requests.
-func (s *Store) WritePart(ctx context.Context, id int64, quota int64, write func(room int64) (int64, string, error)) error {
+func (s *Store) WritePart(ctx context.Context, id int64, quota int64, write func(room int64) (PartWrite, error)) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -375,14 +424,15 @@ func (s *Store) WritePart(ctx context.Context, id int64, quota int64, write func
 			return ErrQuota{Used: used, Limit: quota}
 		}
 	}
-	n, digest, err := write(room)
+	w, err := write(room)
 	if err != nil {
 		return err
 	}
-	if room >= 0 && n > room {
-		return ErrQuota{Used: quota - room, Limit: quota, Wanted: n}
+	if room >= 0 && w.PlainSize > room {
+		return ErrQuota{Used: quota - room, Limit: quota, Wanted: w.PlainSize}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE parts SET status='uploading', size=$2, digest=$3 WHERE id=$1`, id, n, digest); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE parts SET status='uploading', size=$2, digest=$3, content_sha256=$4, enc_scheme=$5, enc_key_id=$6, cipher_size=$7, cipher_sha256=$8 WHERE id=$1`,
+		id, w.PlainSize, w.Digest, w.ContentSHA256, w.EncScheme, w.EncKeyID, w.CipherSize, w.CipherSHA256); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE versions SET size=(SELECT coalesce(sum(size),0) FROM parts WHERE version_id=$1)
@@ -449,20 +499,16 @@ func scanVersions(rows *sql.Rows) ([]Version, error) {
 }
 
 func (s *Store) withParts(ctx context.Context, v *Version) (*Version, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, version_id, idx, kind, status, size, digest, key, shared FROM parts WHERE version_id=$1 ORDER BY idx`, v.ID)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+partSelectCols+` FROM parts WHERE version_id=$1 ORDER BY idx`, v.ID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	v.Parts = nil
 	for rows.Next() {
-		var p Part
-		var size sql.NullInt64
-		if err := rows.Scan(&p.ID, &p.VersionID, &p.Index, &p.Kind, &p.Status, &size, &p.Digest, &p.Key, &p.Shared); err != nil {
+		p, err := scanPart(rows.Scan)
+		if err != nil {
 			return nil, err
-		}
-		if size.Valid {
-			p.Size = &size.Int64
 		}
 		v.Parts = append(v.Parts, p)
 	}
@@ -673,8 +719,8 @@ func (s *Store) Restore(ctx context.Context, id int64) (*Version, []Version, err
 		FROM versions v WHERE v.id=$1 RETURNING id, number`, id, mj).Scan(&newID, &number); err != nil {
 		return nil, nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO parts (version_id, idx, kind, status, size, digest, key)
-		SELECT $2, idx, kind, status, size, digest, key FROM parts WHERE version_id=$1`, id, newID); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO parts (version_id, idx, kind, status, size, digest, content_sha256, key, enc_scheme, enc_key_id, cipher_size, cipher_sha256)
+		SELECT $2, idx, kind, status, size, digest, content_sha256, key, enc_scheme, enc_key_id, cipher_size, cipher_sha256 FROM parts WHERE version_id=$1`, id, newID); err != nil {
 		return nil, nil, err
 	}
 	goneIDs, err := prune(ctx, tx, src.SaveID)
@@ -702,6 +748,36 @@ func (s *Store) Restore(ctx context.Context, id int64) (*Version, []Version, err
 func (s *Store) SetLocation(ctx context.Context, versionID int64, loc Location) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE versions SET backend=$2, location=$3 WHERE id=$1`, versionID, loc.Backend, loc.ID)
 	return err
+}
+
+// SetLocationAndParts atomically updates a version's storage location along with its parts'
+// encryption and integrity metadata after moving bytes between backends.
+func (s *Store) SetLocationAndParts(ctx context.Context, versionID int64, loc Location, parts []Part) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE versions SET backend=$2, location=$3 WHERE id=$1`, versionID, loc.Backend, loc.ID); err != nil {
+		return err
+	}
+	for _, p := range parts {
+		if _, err := tx.ExecContext(ctx, `UPDATE parts SET content_sha256=$2, enc_scheme=$3, enc_key_id=$4, cipher_size=$5, cipher_sha256=$6 WHERE id=$1 AND version_id=$7`,
+			p.ID, p.ContentSHA256, p.EncScheme, p.EncKeyID, p.CipherSize, p.CipherSHA256, versionID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// PartAtLocation returns a live part at loc that points at blob key, if any exists.
+func (s *Store) PartAtLocation(ctx context.Context, key string, loc Location) (*Part, error) {
+	p, err := scanPart(s.db.QueryRowContext(ctx, `SELECT `+partSelectColsPrefixed+` FROM parts p JOIN versions v ON v.id=p.version_id
+		WHERE p.key=$1 AND v.status='live' AND v.backend=$2 AND (v.location=$3 OR v.location='') LIMIT 1`, key, loc.Backend, loc.ID).Scan)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	return &p, err
 }
 
 // Usage includes complete backups and bytes held by uploads still in progress.

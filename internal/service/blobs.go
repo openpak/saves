@@ -132,22 +132,22 @@ func (s *Service) PutBlob(ctx context.Context, in BlobPut) (*BlobInfo, error) {
 			abandon()
 			return nil, err
 		}
-		err = s.Store.WritePart(ctx, p.ID, quota, func(room int64) (int64, string, error) {
+		err = s.Store.WritePart(ctx, p.ID, quota, func(room int64) (store.PartWrite, error) {
 			if room >= 0 && pc.n > room {
-				return 0, "", store.ErrQuota{Used: quota - room, Limit: quota, Wanted: pc.n}
+				return store.PartWrite{}, store.ErrQuota{Used: quota - room, Limit: quota, Wanted: pc.n}
 			}
 			body := io.TeeReader(io.LimitReader(in.Body, pc.n), pc.h)
-			n, digest, err := s.PutPart(ctx, b, p, body, pc.n)
-			if err == nil && n != pc.n {
+			pw, err := s.PutPart(ctx, b, loc.Backend, p, body, pc.n)
+			if err == nil && pw.PlainSize != pc.n {
 				err = ErrBadDigest
 			}
 			if err == nil && !checkMD5(pc.want, pc.h) {
 				err = ErrBadDigest
 			}
 			if pc.kind == "data" {
-				dataDigest = digest
+				dataDigest = pw.Digest
 			}
-			return n, digest, err
+			return pw, err
 		})
 		if err != nil {
 			abandon()
@@ -190,26 +190,22 @@ func (s *Service) PutBlob(ctx context.Context, in BlobPut) (*BlobInfo, error) {
 	return &bi, nil
 }
 
-// OpenBlob opens a blob's data bytes.
+// OpenBlob opens a blob's data bytes, decrypting and verifying integrity.
 func (s *Service) OpenBlob(ctx context.Context, account, platform, title, name string) (io.ReadCloser, int64, *BlobInfo, error) {
 	_, v, err := s.Store.LiveBlob(ctx, account, platform, title, name)
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	var key string
-	for _, p := range v.Parts {
-		if p.Kind == "data" {
-			key = p.Key
+	var dataPart *store.Part
+	for i := range v.Parts {
+		if v.Parts[i].Kind == "data" {
+			dataPart = &v.Parts[i]
 		}
 	}
-	if key == "" {
+	if dataPart == nil {
 		return nil, 0, nil, store.ErrNotFound
 	}
-	b, err := s.BackendAt(ctx, account, v.Loc())
-	if err != nil {
-		return nil, 0, nil, err
-	}
-	rc, size, err := b.Get(ctx, key)
+	rc, size, err := s.OpenPart(ctx, account, v, *dataPart)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -228,11 +224,7 @@ func (s *Service) BlobIcon(ctx context.Context, iconID string) (io.ReadCloser, i
 	}
 	for _, p := range v.Parts {
 		if p.Kind == "icon" {
-			b, err := s.BackendAt(ctx, account, v.Loc())
-			if err != nil {
-				return nil, 0, err
-			}
-			return b.Get(ctx, p.Key)
+			return s.OpenPart(ctx, account, v, p)
 		}
 	}
 	return nil, 0, store.ErrNotFound

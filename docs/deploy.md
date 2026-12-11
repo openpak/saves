@@ -26,3 +26,7 @@ needs `SAVES_DATABASE_URL`, `SAVES_INTERNAL_KEY` and `SAVES_CREDENTIAL_KEY` in t
 
 `SAVES_CREDENTIAL_KEY` seals every player's bucket credentials. To change it, stop the service and run `app rekey` once with `SAVES_CREDENTIAL_KEY_OLD` set to the previous key (re-seals every row, verifies each opens under the new key), then start the service on the new key. Losing it without that disconnects them all;
 rotating it means every player re-enters their secret. Back it up with the database.
+
+`SAVES_BLOB_ENCRYPTION_KEY` (64-char hex or base64 32-byte secret) encrypts save blobs stored on player-connected storage (Google Drive, OneDrive, S3, WebDAV) using chunked AES-256-GCM bound to the blob key and verified against stored sizes/SHA-256 on every download. If unset, a domain-separated key is derived from `SAVES_CREDENTIAL_KEY`. To rotate it without rewriting remote storage, set `SAVES_BLOB_ENCRYPTION_KEY_OLD` to comma-separated previous keys so existing saves continue to decrypt. Back it up alongside `SAVES_CREDENTIAL_KEY` and the database.
+
+To enable Google Drive and OneDrive connection buttons, set `SAVES_GOOGLE_CLIENT_ID` + `SAVES_GOOGLE_CLIENT_SECRET` and/or `SAVES_MICROSOFT_CLIENT_ID` + `SAVES_MICROSOFT_CLIENT_SECRET`.
