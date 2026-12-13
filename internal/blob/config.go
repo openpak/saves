@@ -18,6 +18,8 @@ const (
 	KindWebDAV   = "webdav"
 	KindGoogle   = "gdrive"
 	KindOneDrive = "onedrive"
+	KindDropbox  = "dropbox"
+	KindPCloud   = "pcloud"
 )
 
 // Config is everything a connected storage needs, sealed at rest as one blob. Exactly one of
@@ -37,12 +39,14 @@ type WebDAVConfig struct {
 	Password string `json:"password"` // an app password, ideally
 }
 
-// OAuthConfig is a consumer cloud reached through OAuth: the refresh token is the credential,
-// access tokens are minted from it as needed and cached only in memory.
+// OAuthConfig is a consumer cloud reached through OAuth: the refresh token is the credential
+// (or for pCloud, the non-expiring access token), and short-lived access tokens are minted as
+// needed and cached only in memory.
 type OAuthConfig struct {
-	Provider     string `json:"provider"` // gdrive | onedrive
+	Provider     string `json:"provider"` // gdrive | onedrive | dropbox | pcloud
 	RefreshToken string `json:"refresh_token"`
-	Account      string `json:"account,omitempty"` // the e-mail the provider reported, for display
+	Account      string `json:"account,omitempty"`  // the e-mail the provider reported, for display
+	Location     string `json:"location,omitempty"` // pcloud region: "us" | "eu"
 }
 
 // Providers holds the OAuth client credentials OpenPak registered with each provider. Empty
@@ -50,6 +54,8 @@ type OAuthConfig struct {
 type Providers struct {
 	GoogleClientID, GoogleClientSecret       string
 	MicrosoftClientID, MicrosoftClientSecret string
+	DropboxClientID, DropboxClientSecret     string
+	PCloudClientID, PCloudClientSecret       string
 }
 
 // Public says which kinds this deployment offers to players. Only automated OAuth drives are
@@ -60,6 +66,8 @@ func (p Providers) Public() map[string]bool {
 		KindWebDAV:   false,
 		KindGoogle:   p.GoogleClientID != "",
 		KindOneDrive: p.MicrosoftClientID != "",
+		KindDropbox:  p.DropboxClientID != "",
+		KindPCloud:   p.PCloudClientID != "",
 	}
 }
 
@@ -76,7 +84,7 @@ func (c Config) Describe() map[string]any {
 		if c.WebDAV != nil {
 			out["url"], out["username"] = c.WebDAV.URL, c.WebDAV.Username
 		}
-	case KindGoogle, KindOneDrive:
+	case KindGoogle, KindOneDrive, KindDropbox, KindPCloud:
 		if c.OAuth != nil {
 			out["account"] = c.OAuth.Account
 		}
@@ -102,7 +110,7 @@ func (c Config) LocationID() string {
 		if c.WebDAV != nil {
 			return "webdav:" + strings.TrimRight(c.WebDAV.URL, "/")
 		}
-	case KindGoogle, KindOneDrive:
+	case KindGoogle, KindOneDrive, KindDropbox, KindPCloud:
 		if c.OAuth != nil {
 			return c.Kind + ":" + c.OAuth.Account
 		}
@@ -123,7 +131,7 @@ func NewBackend(cfg Config, p Providers) (Backend, error) {
 			return nil, errors.New("no WebDAV settings")
 		}
 		return NewWebDAV(*cfg.WebDAV)
-	case KindGoogle, KindOneDrive:
+	case KindGoogle, KindOneDrive, KindDropbox, KindPCloud:
 		if cfg.OAuth == nil {
 			return nil, errors.New("no account connected")
 		}

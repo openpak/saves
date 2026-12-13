@@ -17,24 +17,61 @@ import (
 	"time"
 )
 
-// The consumer clouds. Both are reached with a refresh token the player granted through the
-// provider's consent page; nothing here needs a library, only the two REST APIs and a token
-// endpoint each. Scopes are the narrowest that work: Google's drive.file (files this app
-// created) and Microsoft's Files.ReadWrite.AppFolder (an app folder of its own), so OpenPak
-// never sees the rest of anyone's drive.
+// The consumer clouds. Each is reached with a token the player granted through the provider's
+// consent page; nothing here needs a client SDK, only REST APIs and token endpoints. Scopes are
+// the narrowest app-folder permissions available: Google's drive.file, Microsoft's
+// Files.ReadWrite.AppFolder, Dropbox's App folder, and pCloud's App folder, so OpenPak never
+// sees the rest of anyone's drive.
 //
 // Endpoints are variables so a test can stand in for the provider.
 var (
-	GoogleAuthURL   = "https://accounts.google.com/o/oauth2/v2/auth"
-	GoogleTokenURL  = "https://oauth2.googleapis.com/token"
-	GoogleAPI       = "https://www.googleapis.com"
-	GoogleScope     = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email"
-	MicrosoftAuth   = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
-	MicrosoftToken  = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
-	GraphAPI        = "https://graph.microsoft.com/v1.0"
-	MicrosoftScope  = "offline_access Files.ReadWrite.AppFolder User.Read"
-	oauthHTTPClient = &http.Client{Timeout: 10 * time.Minute}
+	GoogleAuthURL     = "https://accounts.google.com/o/oauth2/v2/auth"
+	GoogleTokenURL    = "https://oauth2.googleapis.com/token"
+	GoogleAPI         = "https://www.googleapis.com"
+	GoogleScope       = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email"
+	MicrosoftAuth     = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+	MicrosoftToken    = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+	GraphAPI          = "https://graph.microsoft.com/v1.0"
+	MicrosoftScope    = "offline_access Files.ReadWrite.AppFolder User.Read"
+	DropboxAuthURL    = "https://www.dropbox.com/oauth2/authorize"
+	DropboxTokenURL   = "https://api.dropboxapi.com/oauth2/token"
+	DropboxAPI        = "https://api.dropboxapi.com"
+	DropboxContentAPI = "https://content.dropboxapi.com"
+	PCloudAuthURL     = "https://my.pcloud.com/oauth2/authorize"
+	PCloudUSAPI       = "https://api.pcloud.com"
+	PCloudEUAPI       = "https://eapi.pcloud.com"
+	PCloudDownloadURL = defaultPCloudDownloadURL
+	oauthHTTPClient   = &http.Client{Timeout: 10 * time.Minute}
 )
+
+func defaultPCloudDownloadURL(host, path string) (string, error) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h != "pcloud.com" && !strings.HasSuffix(h, ".pcloud.com") {
+		return "", fmt.Errorf("pcloud: unexpected download host %q", host)
+	}
+	if !strings.HasPrefix(path, "/") {
+		return "", fmt.Errorf("pcloud: unexpected download path %q", path)
+	}
+	return "https://" + h + path, nil
+}
+
+// normalizePCloudLocation maps pCloud's callback locationid/hostname onto a fixed region tag
+// ("us" or "eu") so user-supplied callback query params can never direct requests to arbitrary hosts.
+func normalizePCloudLocation(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "2", "eu", "eapi.pcloud.com":
+		return "eu"
+	default:
+		return "us"
+	}
+}
+
+func pcloudBaseURL(loc string) string {
+	if normalizePCloudLocation(loc) == "eu" {
+		return PCloudEUAPI
+	}
+	return PCloudUSAPI
+}
 
 // AuthURL is the consent page a player is sent to. state is the website's CSRF token.
 func (p Providers) AuthURL(kind, redirectURI, state string) (string, error) {
@@ -57,11 +94,28 @@ func (p Providers) AuthURL(kind, redirectURI, state string) (string, error) {
 		q.Set("scope", MicrosoftScope)
 		q.Set("response_mode", "query")
 		return MicrosoftAuth + "?" + q.Encode(), nil
+	case KindDropbox:
+		if p.DropboxClientID == "" {
+			return "", errors.New("Dropbox is not enabled on this deployment")
+		}
+		q.Set("client_id", p.DropboxClientID)
+		q.Set("token_access_type", "offline")
+		return DropboxAuthURL + "?" + q.Encode(), nil
+	case KindPCloud:
+		if p.PCloudClientID == "" {
+			return "", errors.New("pCloud is not enabled on this deployment")
+		}
+		q.Set("client_id", p.PCloudClientID)
+		return PCloudAuthURL + "?" + q.Encode(), nil
 	}
 	return "", fmt.Errorf("unknown provider %q", kind)
 }
 
 func (p Providers) tokenEndpoint(kind string) (endpoint, id, secret string, err error) {
+	return p.tokenEndpointAt(kind, "")
+}
+
+func (p Providers) tokenEndpointAt(kind, loc string) (endpoint, id, secret string, err error) {
 	switch kind {
 	case KindGoogle:
 		if p.GoogleClientID == "" {
@@ -73,6 +127,16 @@ func (p Providers) tokenEndpoint(kind string) (endpoint, id, secret string, err 
 			return "", "", "", errors.New("OneDrive is not enabled on this deployment")
 		}
 		return MicrosoftToken, p.MicrosoftClientID, p.MicrosoftClientSecret, nil
+	case KindDropbox:
+		if p.DropboxClientID == "" {
+			return "", "", "", errors.New("Dropbox is not enabled on this deployment")
+		}
+		return DropboxTokenURL, p.DropboxClientID, p.DropboxClientSecret, nil
+	case KindPCloud:
+		if p.PCloudClientID == "" {
+			return "", "", "", errors.New("pCloud is not enabled on this deployment")
+		}
+		return pcloudBaseURL(loc) + "/oauth2_token", p.PCloudClientID, p.PCloudClientSecret, nil
 	}
 	return "", "", "", fmt.Errorf("unknown provider %q", kind)
 }
@@ -83,6 +147,8 @@ type tokenReply struct {
 	ExpiresIn    int    `json:"expires_in"`
 	Error        string `json:"error"`
 	ErrorDesc    string `json:"error_description"`
+	Result       int    `json:"result"`     // pCloud non-zero error code
+	LocationID   int    `json:"locationid"` // pCloud region (1=US, 2=EU)
 }
 
 func postForm(ctx context.Context, endpoint string, form url.Values) (tokenReply, error) {
@@ -101,7 +167,13 @@ func postForm(ctx context.Context, endpoint string, form url.Values) (tokenReply
 		return out, fmt.Errorf("token endpoint: %s", resp.Status)
 	}
 	if out.Error != "" {
-		return out, fmt.Errorf("%s: %s", out.Error, out.ErrorDesc)
+		if out.ErrorDesc != "" {
+			return out, fmt.Errorf("%s: %s", out.Error, out.ErrorDesc)
+		}
+		return out, errors.New(out.Error)
+	}
+	if out.Result != 0 {
+		return out, fmt.Errorf("token endpoint: error %d", out.Result)
 	}
 	if out.AccessToken == "" {
 		return out, errors.New("token endpoint answered without a token")
@@ -112,7 +184,13 @@ func postForm(ctx context.Context, endpoint string, form url.Values) (tokenReply
 // Exchange turns the code the consent page sent back into an OAuthConfig, and asks the
 // provider who the account is so the settings page can say.
 func (p Providers) Exchange(ctx context.Context, kind, code, redirectURI string) (OAuthConfig, error) {
-	endpoint, id, secret, err := p.tokenEndpoint(kind)
+	return p.ExchangeWithLocation(ctx, kind, code, redirectURI, "")
+}
+
+// ExchangeWithLocation is Exchange with an optional provider region hint (used by pCloud's
+// locationid/hostname callback parameter).
+func (p Providers) ExchangeWithLocation(ctx context.Context, kind, code, redirectURI, location string) (OAuthConfig, error) {
+	endpoint, id, secret, err := p.tokenEndpointAt(kind, location)
 	if err != nil {
 		return OAuthConfig{}, err
 	}
@@ -120,27 +198,49 @@ func (p Providers) Exchange(ctx context.Context, kind, code, redirectURI string)
 	if kind == KindOneDrive {
 		form.Set("scope", MicrosoftScope)
 	}
+	if kind == KindPCloud {
+		form = url.Values{"client_id": {id}, "client_secret": {secret}, "code": {code}}
+	}
 	tok, err := postForm(ctx, endpoint, form)
 	if err != nil {
 		return OAuthConfig{}, err
+	}
+	if kind == KindPCloud {
+		loc := normalizePCloudLocation(location)
+		if tok.LocationID == 2 {
+			loc = "eu"
+		} else if tok.LocationID == 1 && location == "" {
+			loc = "us"
+		}
+		cfg := OAuthConfig{Provider: kind, RefreshToken: tok.AccessToken, Location: loc}
+		cfg.Account = whoAmI(ctx, kind, tok.AccessToken, loc)
+		return cfg, nil
 	}
 	if tok.RefreshToken == "" {
 		return OAuthConfig{}, errors.New("the provider issued no refresh token; revoke OpenPak in your account and connect again")
 	}
 	cfg := OAuthConfig{Provider: kind, RefreshToken: tok.RefreshToken}
-	cfg.Account = whoAmI(ctx, kind, tok.AccessToken)
+	cfg.Account = whoAmI(ctx, kind, tok.AccessToken, "")
 	return cfg, nil
 }
 
-func whoAmI(ctx context.Context, kind, access string) string {
+func whoAmI(ctx context.Context, kind, access, location string) string {
+	method := http.MethodGet
 	var target string
 	switch kind {
 	case KindGoogle:
 		target = GoogleAPI + "/oauth2/v3/userinfo"
 	case KindOneDrive:
 		target = GraphAPI + "/me"
+	case KindDropbox:
+		method = http.MethodPost
+		target = DropboxAPI + "/2/users/get_current_account"
+	case KindPCloud:
+		target = pcloudBaseURL(location) + "/userinfo"
+	default:
+		return ""
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	req, _ := http.NewRequestWithContext(ctx, method, target, nil)
 	req.Header.Set("Authorization", "Bearer "+access)
 	resp, err := oauthHTTPClient.Do(req)
 	if err != nil {
@@ -198,12 +298,15 @@ func (o *oauthBackend) OnRotate(f func(OAuthConfig)) {
 }
 
 func (o *oauthBackend) token(ctx context.Context) (string, error) {
+	if o.kind == KindPCloud {
+		return o.cfg.RefreshToken, nil
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.access != "" && time.Now().Before(o.expires.Add(-time.Minute)) {
 		return o.access, nil
 	}
-	endpoint, id, secret, err := o.p.tokenEndpoint(o.kind)
+	endpoint, id, secret, err := o.p.tokenEndpointAt(o.kind, o.cfg.Location)
 	if err != nil {
 		return "", err
 	}
@@ -286,31 +389,55 @@ func (o *oauthBackend) reqOnce(ctx context.Context, method, target string, body 
 }
 
 func (o *oauthBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
-	if o.kind == KindOneDrive {
+	switch o.kind {
+	case KindOneDrive:
 		return o.oneDrivePut(ctx, key, r, size)
+	case KindDropbox:
+		return o.dropboxPut(ctx, key, r, size)
+	case KindPCloud:
+		return o.pcloudPut(ctx, key, r, size)
+	default:
+		return o.drivePut(ctx, key, r, size)
 	}
-	return o.drivePut(ctx, key, r, size)
 }
 
 func (o *oauthBackend) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
-	if o.kind == KindOneDrive {
+	switch o.kind {
+	case KindOneDrive:
 		return o.oneDriveGet(ctx, key)
+	case KindDropbox:
+		return o.dropboxGet(ctx, key)
+	case KindPCloud:
+		return o.pcloudGet(ctx, key)
+	default:
+		return o.driveGet(ctx, key)
 	}
-	return o.driveGet(ctx, key)
 }
 
 func (o *oauthBackend) Delete(ctx context.Context, key string) error {
-	if o.kind == KindOneDrive {
+	switch o.kind {
+	case KindOneDrive:
 		return o.oneDriveDelete(ctx, key)
+	case KindDropbox:
+		return o.dropboxDelete(ctx, key)
+	case KindPCloud:
+		return o.pcloudDelete(ctx, key)
+	default:
+		return o.driveDelete(ctx, key)
 	}
-	return o.driveDelete(ctx, key)
 }
 
 func (o *oauthBackend) Stat(ctx context.Context, key string) (int64, error) {
-	if o.kind == KindOneDrive {
+	switch o.kind {
+	case KindOneDrive:
 		return o.oneDriveStat(ctx, key)
+	case KindDropbox:
+		return o.dropboxStat(ctx, key)
+	case KindPCloud:
+		return o.pcloudStat(ctx, key)
+	default:
+		return o.driveStat(ctx, key)
 	}
-	return o.driveStat(ctx, key)
 }
 
 // ---- Google Drive ----
@@ -738,8 +865,10 @@ func (o *oauthBackend) driveStat(ctx context.Context, key string) (int64, error)
 // PUT; anything over four megabytes goes through an upload session in chunks, which is what
 // Graph requires.
 
-const oneDriveSimpleLimit = 4 << 20
-const oneDriveChunk = 10 << 20 // a multiple of 320 KiB, as Graph asks
+var (
+	oneDriveSimpleLimit int64 = 4 << 20
+	oneDriveChunk             = 10 << 20 // a multiple of 320 KiB, as Graph asks
+)
 
 func (o *oauthBackend) oneDriveItem(key string) string {
 	parts := strings.Split(strings.Trim(key, "/"), "/")
@@ -751,38 +880,41 @@ func (o *oauthBackend) oneDriveItem(key string) string {
 
 func (o *oauthBackend) oneDrivePut(ctx context.Context, key string, r io.Reader, size int64) error {
 	if size >= 0 && size <= oneDriveSimpleLimit {
-		resp, err := o.req(ctx, http.MethodPut, o.oneDriveItem(key)+":/content", r, size)
+		resp, err := o.reqOnce(ctx, http.MethodPut, o.oneDriveItem(key)+":/content", r, size, "application/octet-stream")
 		if err != nil {
 			return err
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 300 {
-			return fmt.Errorf("onedrive upload: %s", resp.Status)
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			return fmt.Errorf("onedrive upload: %s %s", resp.Status, strings.TrimSpace(string(msg)))
 		}
 		return nil
 	}
+	// The upload session needs the total size up front; a body of unknown length is read first.
+	if size < 0 {
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		size = int64(len(data))
+		r = bytes.NewReader(data)
+		if size <= oneDriveSimpleLimit {
+			return o.oneDrivePut(ctx, key, r, size)
+		}
+	}
 	body := []byte(`{"item":{"@microsoft.graph.conflictBehavior":"replace"}}`)
-	resp, err := o.req(ctx, http.MethodPost, o.oneDriveItem(key)+":/createUploadSession", bytes.NewReader(body), int64(len(body)))
+	resp, err := o.reqBytes(ctx, http.MethodPost, o.oneDriveItem(key)+":/createUploadSession", body, "application/json")
 	if err != nil {
 		return err
 	}
 	var session struct {
 		UploadURL string `json:"uploadUrl"`
 	}
-	err = json.NewDecoder(resp.Body).Decode(&session)
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	resp.Body.Close()
-	if err != nil || session.UploadURL == "" {
-		return fmt.Errorf("onedrive upload session: %s", resp.Status)
-	}
-	// The session needs the total up front; a body of unknown length is read through first.
-	var data []byte
-	if size < 0 {
-		data, err = io.ReadAll(r)
-		if err != nil {
-			return err
-		}
-		size = int64(len(data))
-		r = bytes.NewReader(data)
+	if resp.StatusCode >= 300 || json.Unmarshal(raw, &session) != nil || session.UploadURL == "" {
+		return fmt.Errorf("onedrive upload session: %s %s", resp.Status, strings.TrimSpace(string(raw)))
 	}
 	var off int64
 	buf := make([]byte, oneDriveChunk)
@@ -799,14 +931,16 @@ func (o *oauthBackend) oneDrivePut(ctx context.Context, key string, r io.Reader,
 			return err
 		}
 		req.ContentLength = int64(n)
+		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", off, off+int64(n)-1, size))
 		cr, err := oauthHTTPClient.Do(req)
 		if err != nil {
 			return err
 		}
+		msg, _ := io.ReadAll(io.LimitReader(cr.Body, 512))
 		cr.Body.Close()
 		if cr.StatusCode >= 300 {
-			return fmt.Errorf("onedrive chunk: %s", cr.Status)
+			return fmt.Errorf("onedrive chunk: %s %s", cr.Status, strings.TrimSpace(string(msg)))
 		}
 		off += int64(n)
 	}
@@ -850,4 +984,426 @@ func (o *oauthBackend) oneDriveStat(ctx context.Context, key string) (int64, err
 		Size int64 `json:"size"`
 	}
 	return item.Size, json.NewDecoder(resp.Body).Decode(&item)
+}
+
+// ---- Dropbox ----
+//
+// An App folder Dropbox app owns a sandboxed /Apps/<name> root where every path starts with
+// "/" and parent folders are created automatically. Small uploads use /2/files/upload; larger
+// or unknown-length streams use chunked upload sessions (start / append_v2 / finish).
+
+var (
+	dropboxSimpleLimit int64 = 8 << 20
+	dropboxChunkSize         = 8 << 20 // multiple of 4 MiB, as Dropbox recommends
+)
+
+func dropboxPath(key string) string {
+	return "/" + strings.TrimLeft(key, "/")
+}
+
+func dropboxHeaderJSON(v any) string {
+	b, _ := json.Marshal(v)
+	var out strings.Builder
+	out.Grow(len(b))
+	for _, r := range string(b) {
+		if r >= 0x7f {
+			fmt.Fprintf(&out, `\u%04x`, r)
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
+func (o *oauthBackend) dropboxContentReq(ctx context.Context, endpoint string, arg any, body []byte) (*http.Response, error) {
+	argHeader := dropboxHeaderJSON(arg)
+	doOnce := func() (*http.Response, error) {
+		access, err := o.token(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var br io.Reader
+		if body != nil {
+			br = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, br)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+access)
+		req.Header.Set("Dropbox-API-Arg", argHeader)
+		if body != nil {
+			req.ContentLength = int64(len(body))
+			req.Header.Set("Content-Type", "application/octet-stream")
+		}
+		return oauthHTTPClient.Do(req)
+	}
+	resp, err := doOnce()
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		return resp, err
+	}
+	resp.Body.Close()
+	o.invalidateToken()
+	return doOnce()
+}
+
+func (o *oauthBackend) dropboxPut(ctx context.Context, key string, r io.Reader, size int64) error {
+	if size >= 0 && size <= dropboxSimpleLimit {
+		return o.dropboxPutSimple(ctx, key, r, size)
+	}
+	return o.dropboxPutSession(ctx, key, r)
+}
+
+func (o *oauthBackend) dropboxPutSimple(ctx context.Context, key string, r io.Reader, size int64) error {
+	access, err := o.token(ctx)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, DropboxContentAPI+"/2/files/upload", r)
+	if err != nil {
+		return err
+	}
+	if size >= 0 {
+		req.ContentLength = size
+	}
+	req.Header.Set("Authorization", "Bearer "+access)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Dropbox-API-Arg", dropboxHeaderJSON(map[string]any{
+		"path": dropboxPath(key),
+		"mode": "overwrite",
+		"mute": true,
+	}))
+	resp, err := oauthHTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("dropbox upload: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+func (o *oauthBackend) dropboxPutSession(ctx context.Context, key string, r io.Reader) error {
+	chunkSize := dropboxChunkSize
+	if chunkSize <= 0 {
+		chunkSize = 8 << 20
+	}
+	buf := make([]byte, chunkSize+1)
+	var (
+		sessionID string
+		off       int64
+		carry     byte
+		hasCarry  bool
+		srcEOF    bool
+	)
+	for {
+		var start int
+		if hasCarry {
+			buf[0] = carry
+			start = 1
+			hasCarry = false
+		}
+		var n int
+		if !srcEOF {
+			rn, eof, rerr := readAtMost(r, buf[start:])
+			if rerr != nil {
+				return rerr
+			}
+			n = start + rn
+			srcEOF = eof
+		} else {
+			n = start
+		}
+		isFinal := n <= chunkSize
+		sendLen := n
+		if !isFinal {
+			sendLen = chunkSize
+			carry = buf[chunkSize]
+			hasCarry = true
+		}
+		chunk := buf[:sendLen]
+		if sessionID == "" && isFinal {
+			resp, err := o.dropboxContentReq(ctx, DropboxContentAPI+"/2/files/upload", map[string]any{
+				"path": dropboxPath(key),
+				"mode": "overwrite",
+				"mute": true,
+			}, chunk)
+			if err != nil {
+				return err
+			}
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("dropbox upload: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+			}
+			return nil
+		}
+		if sessionID == "" {
+			resp, err := o.dropboxContentReq(ctx, DropboxContentAPI+"/2/files/upload_session/start", map[string]any{"close": false}, chunk)
+			if err != nil {
+				return err
+			}
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("dropbox session start: %s %s", resp.Status, strings.TrimSpace(string(raw)))
+			}
+			var out struct {
+				SessionID string `json:"session_id"`
+			}
+			if err := json.Unmarshal(raw, &out); err != nil || out.SessionID == "" {
+				return fmt.Errorf("dropbox session start: missing session_id")
+			}
+			sessionID = out.SessionID
+			off += int64(sendLen)
+			continue
+		}
+		if !isFinal {
+			resp, err := o.dropboxContentReq(ctx, DropboxContentAPI+"/2/files/upload_session/append_v2", map[string]any{
+				"cursor": map[string]any{"session_id": sessionID, "offset": off},
+				"close":  false,
+			}, chunk)
+			if err != nil {
+				return err
+			}
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("dropbox session append: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+			}
+			off += int64(sendLen)
+			continue
+		}
+		resp, err := o.dropboxContentReq(ctx, DropboxContentAPI+"/2/files/upload_session/finish", map[string]any{
+			"cursor": map[string]any{"session_id": sessionID, "offset": off},
+			"commit": map[string]any{"path": dropboxPath(key), "mode": "overwrite", "mute": true},
+		}, chunk)
+		if err != nil {
+			return err
+		}
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("dropbox session finish: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+		}
+		return nil
+	}
+}
+
+func (o *oauthBackend) dropboxGet(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	resp, err := o.dropboxContentReq(ctx, DropboxContentAPI+"/2/files/download", map[string]any{"path": dropboxPath(key)}, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		resp.Body.Close()
+		return nil, 0, fmt.Errorf("dropbox download: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	size := resp.ContentLength
+	if size < 0 {
+		var meta struct {
+			Size int64 `json:"size"`
+		}
+		if json.Unmarshal([]byte(resp.Header.Get("Dropbox-API-Result")), &meta) == nil && meta.Size > 0 {
+			size = meta.Size
+		}
+	}
+	return resp.Body, size, nil
+}
+
+func (o *oauthBackend) dropboxDelete(ctx context.Context, key string) error {
+	body, _ := json.Marshal(map[string]any{"path": dropboxPath(key)})
+	resp, err := o.reqBytes(ctx, http.MethodPost, DropboxAPI+"/2/files/delete_v2", body, "application/json")
+	if err != nil {
+		return err
+	}
+	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict && strings.Contains(string(msg), "not_found") {
+		return nil
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("dropbox delete: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+func (o *oauthBackend) dropboxStat(ctx context.Context, key string) (int64, error) {
+	body, _ := json.Marshal(map[string]any{"path": dropboxPath(key)})
+	resp, err := o.reqBytes(ctx, http.MethodPost, DropboxAPI+"/2/files/get_metadata", body, "application/json")
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return 0, fmt.Errorf("dropbox stat: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	var meta struct {
+		Size int64 `json:"size"`
+	}
+	return meta.Size, json.NewDecoder(resp.Body).Decode(&meta)
+}
+
+// ---- pCloud ----
+//
+// An App folder pCloud app treats folderid=0 (path "/") as the root of /Applications/<name>.
+// Keys are encoded to flat collision-free filenames directly inside folderid=0 so no nested
+// folder creation is needed; uploadfile streams arbitrary sizes with nopartial=1.
+
+func pcloudFilename(key string) string {
+	return strings.NewReplacer("_", "_u", "/", "_s").Replace(strings.TrimLeft(key, "/"))
+}
+
+func (o *oauthBackend) pcloudBase() string {
+	return pcloudBaseURL(o.cfg.Location)
+}
+
+func (o *oauthBackend) pcloudPut(ctx context.Context, key string, r io.Reader, _ int64) error {
+	access, err := o.token(ctx)
+	if err != nil {
+		return err
+	}
+	name := pcloudFilename(key)
+	q := url.Values{"folderid": {"0"}, "nopartial": {"1"}, "filename": {name}}
+	target := o.pcloudBase() + "/uploadfile?" + q.Encode()
+
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	contentType := mw.FormDataContentType()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, pr)
+	if err != nil {
+		_ = pr.Close()
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+access)
+	req.Header.Set("Content-Type", contentType)
+
+	go func() {
+		part, perr := mw.CreateFormFile("file", name)
+		if perr == nil {
+			_, perr = io.Copy(part, r)
+		}
+		if perr == nil {
+			perr = mw.Close()
+		}
+		_ = pw.CloseWithError(perr)
+	}()
+
+	resp, err := oauthHTTPClient.Do(req)
+	if err != nil {
+		_ = pr.CloseWithError(err)
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("pcloud upload: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	var out struct {
+		Result int    `json:"result"`
+		Error  string `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out); err != nil {
+		return fmt.Errorf("pcloud upload: decode: %w", err)
+	}
+	if out.Result != 0 {
+		return fmt.Errorf("pcloud upload: %d %s", out.Result, out.Error)
+	}
+	return nil
+}
+
+func (o *oauthBackend) pcloudGet(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	q := url.Values{"path": {"/" + pcloudFilename(key)}}
+	resp, err := o.req(ctx, http.MethodGet, o.pcloudBase()+"/getfilelink?"+q.Encode(), nil, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	var out struct {
+		Result int      `json:"result"`
+		Error  string   `json:"error"`
+		Hosts  []string `json:"hosts"`
+		Path   string   `json:"path"`
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("pcloud getfilelink: %s", resp.Status)
+	}
+	if out.Result != 0 {
+		return nil, 0, fmt.Errorf("pcloud getfilelink: %d %s", out.Result, out.Error)
+	}
+	if len(out.Hosts) == 0 || out.Path == "" {
+		return nil, 0, errors.New("pcloud getfilelink: missing host or path")
+	}
+	dlURL, err := PCloudDownloadURL(out.Hosts[0], out.Path)
+	if err != nil {
+		return nil, 0, err
+	}
+	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	dlResp, err := oauthHTTPClient.Do(dlReq)
+	if err != nil {
+		return nil, 0, err
+	}
+	if dlResp.StatusCode != http.StatusOK {
+		dlResp.Body.Close()
+		return nil, 0, fmt.Errorf("pcloud download: %s", dlResp.Status)
+	}
+	return dlResp.Body, dlResp.ContentLength, nil
+}
+
+func (o *oauthBackend) pcloudDelete(ctx context.Context, key string) error {
+	q := url.Values{"path": {"/" + pcloudFilename(key)}}
+	resp, err := o.req(ctx, http.MethodGet, o.pcloudBase()+"/deletefile?"+q.Encode(), nil, 0)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("pcloud delete: %s", resp.Status)
+	}
+	var out struct {
+		Result int    `json:"result"`
+		Error  string `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out); err != nil {
+		return fmt.Errorf("pcloud delete: decode: %w", err)
+	}
+	// 2009 = File not found (already deleted).
+	if out.Result != 0 && out.Result != 2009 {
+		return fmt.Errorf("pcloud delete: %d %s", out.Result, out.Error)
+	}
+	return nil
+}
+
+func (o *oauthBackend) pcloudStat(ctx context.Context, key string) (int64, error) {
+	q := url.Values{"path": {"/" + pcloudFilename(key)}}
+	resp, err := o.req(ctx, http.MethodGet, o.pcloudBase()+"/stat?"+q.Encode(), nil, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("pcloud stat: %s", resp.Status)
+	}
+	var out struct {
+		Result   int    `json:"result"`
+		Error    string `json:"error"`
+		Metadata struct {
+			Size int64 `json:"size"`
+		} `json:"metadata"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out); err != nil {
+		return 0, fmt.Errorf("pcloud stat: decode: %w", err)
+	}
+	if out.Result != 0 {
+		return 0, fmt.Errorf("pcloud stat: %d %s", out.Result, out.Error)
+	}
+	return out.Metadata.Size, nil
 }

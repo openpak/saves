@@ -565,6 +565,7 @@ func (s *Server) oauthConnect(w http.ResponseWriter, r *http.Request) {
 		Provider    string `json:"provider"`
 		Code        string `json:"code"`
 		RedirectURI string `json:"redirect_uri"`
+		Location    string `json:"location,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil || in.Code == "" {
 		jsonErr(w, http.StatusBadRequest, "provider, code and redirect_uri required")
@@ -572,7 +573,7 @@ func (s *Server) oauthConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	oc, err := s.Svc.Providers.Exchange(ctx, in.Provider, in.Code, in.RedirectURI)
+	oc, err := s.Svc.Providers.ExchangeWithLocation(ctx, in.Provider, in.Code, in.RedirectURI, in.Location)
 	if err != nil {
 		jsonOut(w, http.StatusUnprocessableEntity, map[string]any{"error": "storage_test_failed", "detail": err.Error()})
 		return

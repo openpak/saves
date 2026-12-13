@@ -514,3 +514,539 @@ func TestCheckHost(t *testing.T) {
 		t.Fatalf("an administrator may allow a private target: %v", err)
 	}
 }
+
+func TestOneDriveBackend(t *testing.T) {
+	oldLimit, oldChunk := oneDriveSimpleLimit, oneDriveChunk
+	oneDriveSimpleLimit = 32
+	oneDriveChunk = 20
+	defer func() { oneDriveSimpleLimit, oneDriveChunk = oldLimit, oldChunk }()
+
+	var mu sync.Mutex
+	files := map[string][]byte{}
+	sessions := map[string]struct {
+		key string
+		buf []byte
+	}{}
+	rotated := ""
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.Form.Get("grant_type") {
+		case "authorization_code":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "od-at-1", "refresh_token": "od-rt-1", "expires_in": 3600})
+		case "refresh_token":
+			if r.Form.Get("refresh_token") != "od-rt-1" {
+				w.WriteHeader(401)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "od-at-2", "refresh_token": "od-rt-2", "expires_in": 3600})
+		}
+	})
+	mux.HandleFunc("GET /me", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"userPrincipalName": "player@outlook.com"})
+	})
+	mux.HandleFunc("/me/drive/special/approot:/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer od-at-2" {
+			w.WriteHeader(401)
+			return
+		}
+		rest := strings.TrimPrefix(r.URL.Path, "/me/drive/special/approot:/")
+		switch {
+		case strings.HasSuffix(rest, ":/content") && r.Method == http.MethodPut:
+			key := strings.TrimSuffix(rest, ":/content")
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			files[key] = b
+			mu.Unlock()
+			w.WriteHeader(200)
+		case strings.HasSuffix(rest, ":/createUploadSession") && r.Method == http.MethodPost:
+			if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+				http.Error(w, "missing application/json", 400)
+				return
+			}
+			key := strings.TrimSuffix(rest, ":/createUploadSession")
+			mu.Lock()
+			sessions["s1"] = struct {
+				key string
+				buf []byte
+			}{key: key}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"uploadUrl": "http://" + r.Host + "/od-session/s1"})
+		case strings.HasSuffix(rest, ":/content") && r.Method == http.MethodGet:
+			key := strings.TrimSuffix(rest, ":/content")
+			mu.Lock()
+			b, ok := files[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(404)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+			_, _ = w.Write(b)
+		case r.Method == http.MethodGet:
+			mu.Lock()
+			b, ok := files[rest]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(404)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"size": len(b)})
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			delete(files, rest)
+			mu.Unlock()
+			w.WriteHeader(204)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	mux.HandleFunc("PUT /od-session/{sid}", func(w http.ResponseWriter, r *http.Request) {
+		chunk, _ := io.ReadAll(r.Body)
+		cr := r.Header.Get("Content-Range")
+		slash := strings.LastIndexByte(cr, '/')
+		total, _ := strconv.ParseInt(cr[slash+1:], 10, 64)
+		mu.Lock()
+		defer mu.Unlock()
+		s := sessions[r.PathValue("sid")]
+		s.buf = append(s.buf, chunk...)
+		sessions[r.PathValue("sid")] = s
+		if int64(len(s.buf)) >= total {
+			files[s.key] = append([]byte(nil), s.buf...)
+			w.WriteHeader(201)
+			return
+		}
+		w.WriteHeader(202)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	oldTok, oldAPI := MicrosoftToken, GraphAPI
+	MicrosoftToken, GraphAPI = srv.URL+"/token", srv.URL
+	defer func() { MicrosoftToken, GraphAPI = oldTok, oldAPI }()
+
+	p := Providers{MicrosoftClientID: "mid", MicrosoftClientSecret: "msec"}
+	oc, err := p.Exchange(context.Background(), KindOneDrive, "code", "https://openpak.org/cb")
+	if err != nil || oc.Account != "player@outlook.com" || oc.RefreshToken != "od-rt-1" {
+		t.Fatalf("exchange: %+v %v", oc, err)
+	}
+	b, err := NewBackend(Config{Kind: KindOneDrive, OAuth: &oc}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.(Rotator).OnRotate(func(next OAuthConfig) { rotated = next.RefreshToken })
+
+	ctx := context.Background()
+	if err := b.Put(ctx, "acct/small", strings.NewReader("hello"), 5); err != nil {
+		t.Fatalf("small put: %v", err)
+	}
+	if rotated != "od-rt-2" {
+		t.Fatalf("expected rotated refresh token od-rt-2, got %q", rotated)
+	}
+	big := testData(55)
+	if err := b.Put(ctx, "acct/big", bytes.NewReader(big), int64(len(big))); err != nil {
+		t.Fatalf("chunked put: %v", err)
+	}
+	if n, err := b.Stat(ctx, "acct/big"); err != nil || n != 55 {
+		t.Fatalf("stat: %d %v", n, err)
+	}
+	rc, n, err := b.Get(ctx, "acct/big")
+	if err != nil || n != 55 {
+		t.Fatalf("get: %d %v", n, err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(got, big) {
+		t.Fatal("onedrive chunked readback mismatch")
+	}
+	if err := b.Delete(ctx, "acct/big"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Stat(ctx, "acct/big"); err == nil {
+		t.Fatal("deleted onedrive object still exists")
+	}
+}
+
+func TestDropboxBackend(t *testing.T) {
+	oldLimit, oldChunk := dropboxSimpleLimit, dropboxChunkSize
+	dropboxSimpleLimit = 32
+	dropboxChunkSize = 20
+	defer func() { dropboxSimpleLimit, dropboxChunkSize = oldLimit, oldChunk }()
+
+	var mu sync.Mutex
+	files := map[string][]byte{}
+	sessions := map[string][]byte{}
+	var refreshCount atomic.Int32
+	activeTok := "dbx-at-1"
+	force401 := false
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /oauth2/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.Form.Get("grant_type") {
+		case "authorization_code":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "dbx-at-0", "refresh_token": "dbx-rt-1", "expires_in": 3600})
+		case "refresh_token":
+			n := refreshCount.Add(1)
+			mu.Lock()
+			activeTok = fmt.Sprintf("dbx-at-%d", n)
+			tok := activeTok
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": tok, "expires_in": 3600})
+		}
+	})
+	checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
+		mu.Lock()
+		tok := activeTok
+		exp := force401
+		if exp {
+			force401 = false
+		}
+		mu.Unlock()
+		if exp || r.Header.Get("Authorization") != "Bearer "+tok {
+			w.WriteHeader(401)
+			return false
+		}
+		return true
+	}
+	mux.HandleFunc("POST /2/users/get_current_account", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer dbx-at-0" {
+			w.WriteHeader(401)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"email": "player@dropbox.test"})
+	})
+	mux.HandleFunc("POST /2/files/upload", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		var arg struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal([]byte(r.Header.Get("Dropbox-API-Arg")), &arg)
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		files[arg.Path] = b
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"size": len(b)})
+	})
+	mux.HandleFunc("POST /2/files/upload_session/start", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		sessions["ds1"] = b
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"session_id": "ds1"})
+	})
+	mux.HandleFunc("POST /2/files/upload_session/append_v2", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		var arg struct {
+			Cursor struct {
+				SessionID string `json:"session_id"`
+				Offset    int    `json:"offset"`
+			} `json:"cursor"`
+		}
+		_ = json.Unmarshal([]byte(r.Header.Get("Dropbox-API-Arg")), &arg)
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		if len(sessions[arg.Cursor.SessionID]) != arg.Cursor.Offset {
+			w.WriteHeader(409)
+			return
+		}
+		sessions[arg.Cursor.SessionID] = append(sessions[arg.Cursor.SessionID], b...)
+		w.WriteHeader(200)
+	})
+	mux.HandleFunc("POST /2/files/upload_session/finish", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		var arg struct {
+			Cursor struct {
+				SessionID string `json:"session_id"`
+				Offset    int    `json:"offset"`
+			} `json:"cursor"`
+			Commit struct {
+				Path string `json:"path"`
+			} `json:"commit"`
+		}
+		_ = json.Unmarshal([]byte(r.Header.Get("Dropbox-API-Arg")), &arg)
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		if len(sessions[arg.Cursor.SessionID]) != arg.Cursor.Offset {
+			w.WriteHeader(409)
+			return
+		}
+		files[arg.Commit.Path] = append(append([]byte(nil), sessions[arg.Cursor.SessionID]...), b...)
+		delete(sessions, arg.Cursor.SessionID)
+		_ = json.NewEncoder(w).Encode(map[string]any{"size": len(files[arg.Commit.Path])})
+	})
+	mux.HandleFunc("POST /2/files/download", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		var arg struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal([]byte(r.Header.Get("Dropbox-API-Arg")), &arg)
+		mu.Lock()
+		b, ok := files[arg.Path]
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(409)
+			return
+		}
+		w.Header().Set("Dropbox-API-Result", fmt.Sprintf(`{"size":%d}`, len(b)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("POST /2/files/get_metadata", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		var arg struct {
+			Path string `json:"path"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&arg)
+		mu.Lock()
+		b, ok := files[arg.Path]
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"size": len(b)})
+	})
+	mux.HandleFunc("POST /2/files/delete_v2", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		var arg struct {
+			Path string `json:"path"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&arg)
+		mu.Lock()
+		_, ok := files[arg.Path]
+		delete(files, arg.Path)
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(409)
+			_, _ = io.WriteString(w, `{"error_summary":"path_lookup/not_found/"}`)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"path_lower": arg.Path}})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	oldTok, oldAPI, oldContent := DropboxTokenURL, DropboxAPI, DropboxContentAPI
+	DropboxTokenURL, DropboxAPI, DropboxContentAPI = srv.URL+"/oauth2/token", srv.URL, srv.URL
+	defer func() { DropboxTokenURL, DropboxAPI, DropboxContentAPI = oldTok, oldAPI, oldContent }()
+
+	p := Providers{DropboxClientID: "did", DropboxClientSecret: "dsec"}
+	if u, err := p.AuthURL(KindDropbox, "https://openpak.org/cb", "st"); err != nil || !strings.Contains(u, "token_access_type=offline") {
+		t.Fatalf("auth url: %q %v", u, err)
+	}
+	oc, err := p.Exchange(context.Background(), KindDropbox, "code", "https://openpak.org/cb")
+	if err != nil || oc.Account != "player@dropbox.test" || oc.RefreshToken != "dbx-rt-1" {
+		t.Fatalf("exchange: %+v %v", oc, err)
+	}
+	cfg := Config{Kind: KindDropbox, OAuth: &oc}
+	if _, err := Test(context.Background(), cfg, p); err != nil {
+		t.Fatalf("dropbox test: %v", err)
+	}
+	b, err := NewBackend(cfg, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	big := testData(55)
+	mu.Lock()
+	force401 = true
+	mu.Unlock()
+	if err := b.Put(ctx, "acct/switch/big", &trickleReader{data: big, step: 13}, -1); err != nil {
+		t.Fatalf("dropbox session put: %v", err)
+	}
+	if refreshCount.Load() < 2 {
+		t.Fatalf("expected >=2 refreshes after 401, got %d", refreshCount.Load())
+	}
+	if n, err := b.Stat(ctx, "acct/switch/big"); err != nil || n != 55 {
+		t.Fatalf("dropbox stat: %d %v", n, err)
+	}
+	rc, n, err := b.Get(ctx, "acct/switch/big")
+	if err != nil || n != 55 {
+		t.Fatalf("dropbox get: %d %v", n, err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(got, big) {
+		t.Fatal("dropbox readback mismatch")
+	}
+	if err := b.Delete(ctx, "acct/switch/big"); err != nil {
+		t.Fatal(err)
+	}
+	// Second delete (not_found) is idempotent.
+	if err := b.Delete(ctx, "acct/switch/big"); err != nil {
+		t.Fatalf("idempotent delete failed: %v", err)
+	}
+}
+
+func TestPCloudBackend(t *testing.T) {
+	if _, err := defaultPCloudDownloadURL("evil.example", "/file"); err == nil {
+		t.Fatal("defaultPCloudDownloadURL must reject non-pcloud hosts")
+	}
+	if u, err := defaultPCloudDownloadURL("c63.pcloud.com", "/abc/file"); err != nil || u != "https://c63.pcloud.com/abc/file" {
+		t.Fatalf("defaultPCloudDownloadURL valid host: %q %v", u, err)
+	}
+
+	var mu sync.Mutex
+	files := map[string][]byte{}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /oauth2_token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.Form.Get("code") != "pcode" || r.Form.Get("client_id") != "pid" || r.Form.Get("client_secret") != "psec" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": 2000, "error": "bad code"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": 0, "access_token": "pc-tok-eu", "locationid": 2})
+	})
+	mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer pc-tok-eu" {
+			w.WriteHeader(401)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": 0, "email": "player@pcloud.eu"})
+	})
+	mux.HandleFunc("POST /uploadfile", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer pc-tok-eu" || r.URL.Query().Get("nopartial") != "1" {
+			w.WriteHeader(400)
+			return
+		}
+		mr, err := r.MultipartReader()
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		part, err := mr.NextPart()
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		data, _ := io.ReadAll(part)
+		name := r.URL.Query().Get("filename")
+		mu.Lock()
+		files["/"+name] = data
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": 0})
+	})
+	mux.HandleFunc("GET /stat", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer pc-tok-eu" {
+			w.WriteHeader(401)
+			return
+		}
+		mu.Lock()
+		b, ok := files[r.URL.Query().Get("path")]
+		mu.Unlock()
+		if !ok {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": 2009, "error": "File not found."})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": 0, "metadata": map[string]any{"size": len(b)}})
+	})
+	mux.HandleFunc("GET /getfilelink", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer pc-tok-eu" {
+			w.WriteHeader(401)
+			return
+		}
+		p := r.URL.Query().Get("path")
+		mu.Lock()
+		_, ok := files[p]
+		mu.Unlock()
+		if !ok {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": 2009, "error": "File not found."})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": 0, "hosts": []string{"c1.pcloud.com"}, "path": "/dl" + p})
+	})
+	mux.HandleFunc("GET /dl/{name}", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		b, ok := files["/"+r.PathValue("name")]
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(404)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("GET /deletefile", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer pc-tok-eu" {
+			w.WriteHeader(401)
+			return
+		}
+		p := r.URL.Query().Get("path")
+		mu.Lock()
+		_, ok := files[p]
+		delete(files, p)
+		mu.Unlock()
+		if !ok {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": 2009, "error": "File not found."})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": 0})
+	})
+
+	euSrv := httptest.NewServer(mux)
+	defer euSrv.Close()
+	oldUS, oldEU, oldDL := PCloudUSAPI, PCloudEUAPI, PCloudDownloadURL
+	PCloudUSAPI = "http://127.0.0.1:1" // must not be hit when locationid=2
+	PCloudEUAPI = euSrv.URL
+	PCloudDownloadURL = func(_, path string) (string, error) { return euSrv.URL + path, nil }
+	defer func() { PCloudUSAPI, PCloudEUAPI, PCloudDownloadURL = oldUS, oldEU, oldDL }()
+
+	p := Providers{PCloudClientID: "pid", PCloudClientSecret: "psec"}
+	oc, err := p.ExchangeWithLocation(context.Background(), KindPCloud, "pcode", "https://openpak.org/cb", "2")
+	if err != nil || oc.Account != "player@pcloud.eu" || oc.Location != "eu" || oc.RefreshToken != "pc-tok-eu" {
+		t.Fatalf("pcloud exchange: %+v %v", oc, err)
+	}
+	cfg := Config{Kind: KindPCloud, OAuth: &oc}
+	if _, err := Test(context.Background(), cfg, p); err != nil {
+		t.Fatalf("pcloud test: %v", err)
+	}
+	b, err := NewBackend(cfg, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	key := "acct/switch/0100_test/1/4096"
+	payload := testData(123)
+	if err := b.Put(ctx, key, bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatalf("pcloud put: %v", err)
+	}
+	if n, err := b.Stat(ctx, key); err != nil || n != 123 {
+		t.Fatalf("pcloud stat: %d %v", n, err)
+	}
+	rc, n, err := b.Get(ctx, key)
+	if err != nil || n != 123 {
+		t.Fatalf("pcloud get: %d %v", n, err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatal("pcloud readback mismatch")
+	}
+	if err := b.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	// Second delete (result=2009) is idempotent.
+	if err := b.Delete(ctx, key); err != nil {
+		t.Fatalf("pcloud idempotent delete: %v", err)
+	}
+}

@@ -29,4 +29,8 @@ rotating it means every player re-enters their secret. Back it up with the datab
 
 `SAVES_BLOB_ENCRYPTION_KEY` (64-char hex or base64 32-byte secret) encrypts save blobs stored on player-connected storage (Google Drive, OneDrive, S3, WebDAV) using chunked AES-256-GCM bound to the blob key and verified against stored sizes/SHA-256 on every download. If unset, a domain-separated key is derived from `SAVES_CREDENTIAL_KEY`. To rotate it without rewriting remote storage, set `SAVES_BLOB_ENCRYPTION_KEY_OLD` to comma-separated previous keys so existing saves continue to decrypt. Back it up alongside `SAVES_CREDENTIAL_KEY` and the database.
 
-To enable Google Drive and OneDrive connection buttons, set `SAVES_GOOGLE_CLIENT_ID` + `SAVES_GOOGLE_CLIENT_SECRET` and/or `SAVES_MICROSOFT_CLIENT_ID` + `SAVES_MICROSOFT_CLIENT_SECRET`.
+To enable cloud drive connection buttons, set the corresponding OAuth credentials:
+`SAVES_GOOGLE_CLIENT_ID` + `SAVES_GOOGLE_CLIENT_SECRET` (Google Drive),
+`SAVES_MICROSOFT_CLIENT_ID` + `SAVES_MICROSOFT_CLIENT_SECRET` (OneDrive),
+`SAVES_DROPBOX_CLIENT_ID` + `SAVES_DROPBOX_CLIENT_SECRET` (Dropbox),
+and/or `SAVES_PCLOUD_CLIENT_ID` + `SAVES_PCLOUD_CLIENT_SECRET` (pCloud).

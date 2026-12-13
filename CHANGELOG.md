@@ -3,6 +3,11 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.8.0 — 2026-12-13
+
+- **Dropbox & pCloud automated cloud drives:** added sandboxed App folder OAuth2 backends for Dropbox (`SAVES_DROPBOX_CLIENT_ID` / `SAVES_DROPBOX_CLIENT_SECRET`, chunked upload sessions, offline refresh tokens) and pCloud (`SAVES_PCLOUD_CLIENT_ID` / `SAVES_PCLOUD_CLIENT_SECRET`, US/EU region routing via allowlisted `locationid`, streaming `nopartial=1` uploads). Both receive the same server-side AEAD encryption, tamper verification, and automatic migration on connect as Google Drive.
+- **OneDrive hardening:** `createUploadSession` now sends `Content-Type: application/json` with automatic `401` token refresh retry, simple uploads send `application/octet-stream`, and unknown-length uploads under 4 MiB fall back cleanly to simple PUT.
+
 ## v0.7.3 — 2026-12-13
 
 - **Auto-move on storage connect:** connecting a cloud drive (or other storage) immediately copies any live saves still stored on OpenPak's own allowance onto the connected storage (encrypted and verified by read-back) and deletes the source bytes from OpenPak's database as each version finishes.

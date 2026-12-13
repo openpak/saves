@@ -16,6 +16,8 @@
 //	SAVES_SWITCH_TITLES    comma-separated title ids whose Switch policy is ALL_OK; empty allows every title
 //	SAVES_GOOGLE_CLIENT_ID / SAVES_GOOGLE_CLIENT_SECRET       Google Drive; unset = not offered
 //	SAVES_MICROSOFT_CLIENT_ID / SAVES_MICROSOFT_CLIENT_SECRET OneDrive; unset = not offered
+//	SAVES_DROPBOX_CLIENT_ID / SAVES_DROPBOX_CLIENT_SECRET     Dropbox; unset = not offered
+//	SAVES_PCLOUD_CLIENT_ID / SAVES_PCLOUD_CLIENT_SECRET       pCloud; unset = not offered
 package main
 
 import (
@@ -105,6 +107,8 @@ func main() {
 		Providers: blob.Providers{
 			GoogleClientID: os.Getenv("SAVES_GOOGLE_CLIENT_ID"), GoogleClientSecret: os.Getenv("SAVES_GOOGLE_CLIENT_SECRET"),
 			MicrosoftClientID: os.Getenv("SAVES_MICROSOFT_CLIENT_ID"), MicrosoftClientSecret: os.Getenv("SAVES_MICROSOFT_CLIENT_SECRET"),
+			DropboxClientID: os.Getenv("SAVES_DROPBOX_CLIENT_ID"), DropboxClientSecret: os.Getenv("SAVES_DROPBOX_CLIENT_SECRET"),
+			PCloudClientID: os.Getenv("SAVES_PCLOUD_CLIENT_ID"), PCloudClientSecret: os.Getenv("SAVES_PCLOUD_CLIENT_SECRET"),
 		},
 		BlobRetention: blobRetention(env("SAVES_BLOB_KEEP", "default=1")),
 		BlobMax:       blobMax,
