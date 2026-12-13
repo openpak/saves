@@ -30,6 +30,10 @@ CREATE TABLE IF NOT EXISTS blob_chunks (
   idx  int  NOT NULL,
   data bytea NOT NULL,
   PRIMARY KEY (key, idx)
+);
+CREATE TABLE IF NOT EXISTS blob_imported_keys (
+  key         text PRIMARY KEY,
+  imported_at timestamptz NOT NULL DEFAULT now()
 );`
 
 type pg struct {
@@ -191,6 +195,9 @@ func ImportDir(ctx context.Context, b Backend, dir string) (ImportResult, error)
 		var dbSum string
 		err = p.db.QueryRowContext(ctx, `SELECT size, sha256 FROM blob_objects WHERE key=$1`, key).Scan(&dbSize, &dbSum)
 		if err == nil {
+			if _, err := p.db.ExecContext(ctx, `INSERT INTO blob_imported_keys (key) VALUES ($1) ON CONFLICT DO NOTHING`, key); err != nil {
+				return err
+			}
 			if dbSize == size && dbSum == sum {
 				res.Skipped++
 			} else {
@@ -199,6 +206,13 @@ func ImportDir(ctx context.Context, b Backend, dir string) (ImportResult, error)
 			return nil
 		}
 		if err != sql.ErrNoRows {
+			return err
+		}
+		var seen string
+		if err := p.db.QueryRowContext(ctx, `SELECT key FROM blob_imported_keys WHERE key=$1`, key).Scan(&seen); err == nil {
+			res.Skipped++
+			return nil
+		} else if err != sql.ErrNoRows {
 			return err
 		}
 		f, err := os.Open(path)
@@ -218,6 +232,9 @@ func ImportDir(ctx context.Context, b Backend, dir string) (ImportResult, error)
 		got, err := io.Copy(h, rc)
 		if err != nil || got != size || n != size || hex.EncodeToString(h.Sum(nil)) != sum {
 			return fmt.Errorf("verify %s: stored copy does not match the file", key)
+		}
+		if _, err := p.db.ExecContext(ctx, `INSERT INTO blob_imported_keys (key) VALUES ($1) ON CONFLICT DO NOTHING`, key); err != nil {
+			return err
 		}
 		res.Imported++
 		return nil

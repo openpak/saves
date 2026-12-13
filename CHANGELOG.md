@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.7.3 — 2026-12-13
+
+- **Auto-move on storage connect:** connecting a cloud drive (or other storage) immediately copies any live saves still stored on OpenPak's own allowance onto the connected storage (encrypted and verified by read-back) and deletes the source bytes from OpenPak's database as each version finishes.
+- **Prevent legacy `/app/data` re-import:** `ImportDir` tracks imported keys in `blob_imported_keys` so files previously migrated from `/app/data` are never resurrected into Postgres after being moved to user storage or deleted.
+- **25 MiB default hosted allowance & automated drives only:** lowered default `SAVES_ALLOWANCE_BYTES` from 1 GiB to 25 MiB (`26214400` bytes) and stopped advertising manual S3/WebDAV in `/internal/storage/kinds` (only automated OAuth drives such as Google Drive are offered; existing S3/WebDAV connections remain readable and disconnectable).
+
 ## v0.7.0 — 2026-12-11
 
 - **Google Drive hardening:** uploads larger than 4 MiB or without a known length now stream through Google Drive resumable upload sessions (`uploadType=resumable`, 4 MiB chunks, `308` -> `200`/`201`) so Switch 8 MiB component uploads never hit Drive's 5 MiB multipart cap; `"OpenPak saves"` folder lookup/creation is mutex-serialized; expired access tokens (`401`) and trashed cached folder IDs (`404`) refresh and recover automatically; queries order by `modifiedTime desc`.

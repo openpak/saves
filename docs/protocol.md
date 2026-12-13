@@ -59,7 +59,7 @@ datatype, the origin console/emulator, and whether the digest is one the console
 backup and any unresolved conflict. It is applied when an upload completes and by the periodic sweep for saves
 nobody uploads to again (50 saves per pass).
 
-The quota is `SAVES_ALLOWANCE_BYTES` per account (default 1 GiB during the alpha phase; counted over live and
+The quota is `SAVES_ALLOWANCE_BYTES` per account (default 25 MiB before connecting a cloud drive; counted over live and
 uploading backups on the OpenPak-hosted allowance). It counts compressed component bytes,
 not the expanded save-image `data_size`; ACNH island backups can therefore upload even when
 their expanded image exceeds the remaining allowance. Each blob PUT holds the account's

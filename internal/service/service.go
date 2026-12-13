@@ -47,6 +47,9 @@ type Service struct {
 
 	backendsMu sync.Mutex
 	backends   map[string]cachedBackend
+
+	movesMu sync.Mutex
+	moving  map[string]bool
 }
 
 // ShouldEncrypt reports whether blobs stored on backendKind receive server-side AEAD encryption.
@@ -219,9 +222,48 @@ func (s *Service) DeleteBlobs(ctx context.Context, account string, v store.Versi
 	_ = s.Store.Forget(ctx, v.ID)
 }
 
+func (s *Service) claimMove(account string) bool {
+	s.movesMu.Lock()
+	defer s.movesMu.Unlock()
+	if s.moving == nil {
+		s.moving = map[string]bool{}
+	}
+	if s.moving[account] {
+		return false
+	}
+	s.moving[account] = true
+	return true
+}
+
+func (s *Service) releaseMove(account string) {
+	s.movesMu.Lock()
+	delete(s.moving, account)
+	s.movesMu.Unlock()
+}
+
+// StartMove launches Move in the background unless one is already running for account.
+// It records move_state="moving" synchronously before returning so callers see it immediately.
+func (s *Service) StartMove(account string, toAllowance, localOnly bool) bool {
+	if !s.claimMove(account) {
+		return false
+	}
+	_ = s.Store.SetMoveState(context.Background(), account, "moving")
+	go func() {
+		defer s.releaseMove(account)
+		s.runMove(account, toAllowance, localOnly)
+	}()
+	return true
+}
+
+// StartMoveLocal moves an account's OpenPak-hosted saves onto its newly connected storage in
+// the background, freeing the bytes from OpenPak's own storage once each copy is verified.
+func (s *Service) StartMoveLocal(account string) bool {
+	return s.StartMove(account, false, true)
+}
+
 // Move copies every live version that is not already at the destination into it, verifies each
 // object by reading it back, and only then points the index at the copy. The source bytes go
-// last, and only the ones nothing else still refers to.
+// right after each version switches over, and only the ones nothing else still refers to.
 //
 // It is durable in the only way that matters: nothing is deleted before the index points at a
 // verified copy, so a crash leaves at worst an orphan at the destination and a version still
@@ -230,6 +272,14 @@ func (s *Service) DeleteBlobs(ctx context.Context, account string, v store.Versi
 //
 // toAllowance moves the other way, back onto OpenPak's own storage, and is bounded by it.
 func (s *Service) Move(account string, toAllowance bool) {
+	if !s.claimMove(account) {
+		return
+	}
+	defer s.releaseMove(account)
+	s.runMove(account, toAllowance, false)
+}
+
+func (s *Service) runMove(account string, toAllowance, localOnly bool) {
 	ctx := context.Background()
 	fail := func(err error) {
 		log.Printf("[saves] move %s: %v", account, err)
@@ -248,17 +298,19 @@ func (s *Service) Move(account string, toAllowance bool) {
 		}
 	}
 	_ = s.Store.SetMoveState(ctx, account, "moving")
-	vs, err := s.Store.LiveVersionsElsewhere(ctx, account, dstLoc)
+	var (
+		vs  []store.Version
+		err error
+	)
+	if !toAllowance && localOnly {
+		vs, err = s.Store.LiveVersions(ctx, account, blob.Local)
+	} else {
+		vs, err = s.Store.LiveVersionsElsewhere(ctx, account, dstLoc)
+	}
 	if err != nil {
 		fail(err)
 		return
 	}
-	type source struct {
-		loc     store.Location
-		key     string
-		version int64
-	}
-	var freed []source
 	copied := map[string]store.Part{}
 	for i, v := range vs {
 		src, err := s.BackendAt(ctx, account, v.Loc())
@@ -297,24 +349,19 @@ func (s *Service) Move(account string, toAllowance bool) {
 			fail(err)
 			return
 		}
+		// Delete source bytes right after the version is verified and switched over, so any
+		// interruption still leaves already-migrated saves freed from OpenPak's own storage.
+		srcLoc := v.Loc()
 		for _, p := range v.Parts {
-			freed = append(freed, source{loc: v.Loc(), key: p.Key, version: v.ID})
+			used, err := s.Store.KeyInUse(ctx, p.Key, v.ID, srcLoc)
+			if err != nil || used {
+				continue
+			}
+			if err := src.Delete(ctx, p.Key); err != nil {
+				log.Printf("[saves] move %s: the old storage kept %s: %v", account, p.Key, err)
+			}
 		}
 		_ = s.Store.SetMoveState(ctx, account, fmt.Sprintf("moving: %d of %d", i+1, len(vs)))
-	}
-	for _, f := range freed {
-		used, err := s.Store.KeyInUse(ctx, f.key, f.version, f.loc)
-		if err != nil || used {
-			continue
-		}
-		b, err := s.BackendAt(ctx, account, f.loc)
-		if err != nil {
-			log.Printf("[saves] move %s: the old storage kept %s: %v", account, f.key, err)
-			continue
-		}
-		if err := b.Delete(ctx, f.key); err != nil {
-			log.Printf("[saves] move %s: the old storage kept %s: %v", account, f.key, err)
-		}
 	}
 	s.Store.Audit(ctx, account, "move", map[string]any{"versions": len(vs), "to": dstLoc.ID})
 	_ = s.Store.SetMoveState(ctx, account, fmt.Sprintf("done: %d versions", len(vs)))

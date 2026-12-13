@@ -52,11 +52,12 @@ type Providers struct {
 	MicrosoftClientID, MicrosoftClientSecret string
 }
 
-// Public says which kinds this deployment can connect.
+// Public says which kinds this deployment offers to players. Only automated OAuth drives are
+// offered in the UI; manual S3/WebDAV backends stay wired for existing connections only.
 func (p Providers) Public() map[string]bool {
 	return map[string]bool{
-		KindS3:       true,
-		KindWebDAV:   true,
+		KindS3:       false,
+		KindWebDAV:   false,
 		KindGoogle:   p.GoogleClientID != "",
 		KindOneDrive: p.MicrosoftClientID != "",
 	}

@@ -533,6 +533,11 @@ func (s *Server) storeTested(w http.ResponseWriter, r *http.Request, account str
 	s.Svc.InvalidateBackend(account)
 	_ = s.Svc.Store.SetTestResult(ctx, account, true, warning)
 	s.Svc.Store.Audit(ctx, account, "storage_connect", cfg.Describe())
+	// Immediately move any saves still hosted on OpenPak's own storage into the newly connected
+	// storage so our servers don't keep holding data once a player connects their own drive.
+	if vs, err := s.Svc.Store.LiveVersions(ctx, account, blob.Local); err == nil && len(vs) > 0 {
+		s.Svc.StartMoveLocal(account)
+	}
 	v, _ := s.storageView(ctx, account)
 	jsonOut(w, 200, map[string]any{"storage": v, "warning": warning})
 }
@@ -600,7 +605,10 @@ func (s *Server) move(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusConflict, "a move is already running")
 		return
 	}
-	go s.Svc.Move(account, toAllowance)
+	if !s.Svc.StartMove(account, toAllowance, false) {
+		jsonErr(w, http.StatusConflict, "a move is already running")
+		return
+	}
 	jsonOut(w, http.StatusAccepted, map[string]any{"move_state": "moving"})
 }
 

@@ -158,6 +158,18 @@ func TestImportDirIdempotent(t *testing.T) {
 	if got := readAll(t, b2, prefix+"/a/one"); string(got) != "newer" {
 		t.Fatalf("database copy was overwritten: %q", got)
 	}
+	// a previously imported key that was later deleted (e.g. moved to user storage) must not be
+	// resurrected from the legacy directory on the next restart.
+	if err := b2.Delete(ctx, prefix+"/a/two"); err != nil {
+		t.Fatal(err)
+	}
+	r4, err := ImportDir(ctx, b2, dir)
+	if err != nil || r4.Imported != 0 || r4.Skipped != 2 || r4.Differs != 1 {
+		t.Fatalf("fourth import after delete %+v %v", r4, err)
+	}
+	if _, err := b2.Stat(ctx, prefix+"/a/two"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted key was resurrected by ImportDir: %v", err)
+	}
 	// missing dir is not an error
 	if r, err := ImportDir(ctx, b2, filepath.Join(dir, "nope")); err != nil || r.Files != 0 {
 		t.Fatalf("missing dir: %+v %v", r, err)

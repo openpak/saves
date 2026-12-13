@@ -390,7 +390,7 @@ func TestGoogleDriveEndToEndAndTamperDetection(t *testing.T) {
 
 	// 1. Storage kinds & OAuth connection flow.
 	resp, b := do("GET", "/internal/storage/kinds", nil, nil)
-	if resp.StatusCode != 200 || !strings.Contains(string(b), `"gdrive"`) {
+	if resp.StatusCode != 200 || !strings.Contains(string(b), `"gdrive":true`) || !strings.Contains(string(b), `"s3":false`) || !strings.Contains(string(b), `"webdav":false`) {
 		t.Fatalf("kinds = %d %s", resp.StatusCode, b)
 	}
 	resp, b = do("GET", "/internal/storage/oauth/gdrive/url?redirect_uri=https://openpak.org/cb&state=xyz", nil, nil)
@@ -756,4 +756,189 @@ func TestGoogleDriveEndToEndAndTamperDetection(t *testing.T) {
 		t.Fatalf("expected failed move on tampered Drive file, got %q", stRow.MoveState)
 	}
 	fg.setData(movedDeltaKey, origMovedEnc)
+}
+
+func TestGoogleDriveConnectAutoMovesLocalSaves(t *testing.T) {
+	dbURL := requireDB(t)
+	st, err := store.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	fg := newFakeGDrive(t)
+	local, err := blob.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key1 := bytes.Repeat([]byte{0x42}, 32)
+	credKey := []byte("0123456789abcdef0123456789abcdef")
+
+	svc := &service.Service{
+		Store:         st,
+		Local:         local,
+		Allowance:     16 << 20,
+		CredentialKey: credKey,
+		BlobKeys:      blob.KeyRing{Primary: key1},
+		Providers:     blob.Providers{GoogleClientID: "gid", GoogleClientSecret: "gsec"},
+		URLKey:        []byte("url-secret-key"),
+		BlobRetention: map[string]int{"ps3": 1, "default": 1},
+		BlobMax:       16 << 20,
+		UploadHost:    "up.test",
+		DownloadHost:  "down.test",
+	}
+	mux := http.NewServeMux()
+	(&api.Server{Svc: svc, Key: "internal"}).Register(mux)
+	(&switchscsi.Server{Svc: svc}).Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	acct := fmt.Sprintf("acct-gd-auto-%d", time.Now().UnixNano())
+	base := "/internal/accounts/" + acct
+	sw := map[string]string{"X-OpenPak-Account": acct, "X-OpenPak-NSA": "nsa1", "X-OpenPak-Device": "dev1"}
+
+	do := func(method, path string, body io.Reader, hdr map[string]string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Internal-Key", "internal")
+		if r, ok := body.(*bytes.Reader); ok {
+			req.ContentLength = int64(r.Len())
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, b
+	}
+
+	// 1. Upload a Switch archive and a PS3 neutral blob onto OpenPak's own local storage first.
+	resp, b := do("POST", "/scsi/api/console/v3/save_data_archives/start_upload",
+		bytes.NewReader([]byte(`{"application_id":"0100152000022000","datatype":0,"data_size":64,"saved_at_as_unixtime":1783207776,"encoded_digest":"IHrhTwvELqY"}`)), sw)
+	if resp.StatusCode != 201 {
+		t.Fatalf("start_upload: %d %s", resp.StatusCode, b)
+	}
+	var started struct {
+		A struct {
+			ID int64 `json:"id"`
+		} `json:"save_data_archive"`
+	}
+	_ = json.Unmarshal(b, &started)
+	aid := fmt.Sprint(started.A.ID)
+
+	saveBytes := []byte("hosted-switch-save-bytes-to-auto-migrate")
+	resp, b = do("POST", "/scsi/api/console/v3/save_data_archives/"+aid+"/component_files/create",
+		bytes.NewReader([]byte(`{"index":4096,"datatype":"save"}`)), sw)
+	if resp.StatusCode != 201 {
+		t.Fatalf("component create: %d %s", resp.StatusCode, b)
+	}
+	var created struct {
+		C struct {
+			ID     int64  `json:"id"`
+			PutURL string `json:"put_url"`
+		} `json:"component_file"`
+	}
+	_ = json.Unmarshal(b, &created)
+	pu, _ := url.Parse(created.C.PutURL)
+	resp, b = do("PUT", "/scsi"+pu.Path+"?"+pu.RawQuery, bytes.NewReader(saveBytes), nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("putBlob: %d %s", resp.StatusCode, b)
+	}
+	resp, b = do("POST", fmt.Sprintf("/scsi/api/console/v3/component_files/%d/finish_upload", created.C.ID),
+		bytes.NewReader([]byte(fmt.Sprintf(`{"archive_size":%d,"encoded_archive_digest":"dig_4096"}`, len(saveBytes)))), sw)
+	if resp.StatusCode != 200 {
+		t.Fatalf("component finish: %d %s", resp.StatusCode, b)
+	}
+	resp, b = do("POST", "/scsi/api/console/v3/save_data_archives/"+aid+"/finish_upload", bytes.NewReader([]byte(`{"encoded_mac":"m"}`)), sw)
+	if resp.StatusCode != 200 {
+		t.Fatalf("archive finish: %d %s", resp.StatusCode, b)
+	}
+
+	iconBytes := []byte("PNGICON")
+	blobBytes := []byte("hosted-ps3-blob-bytes-to-auto-migrate")
+	resp, b = do("PUT", base+"/blobs/ps3/BLUS00001/SAVEAUTO", bytes.NewReader(append(append([]byte{}, iconBytes...), blobBytes...)), putHdr(iconBytes, blobBytes, `{"title":"Auto"}`))
+	if resp.StatusCode != 200 {
+		t.Fatalf("put neutral blob: %d %s", resp.StatusCode, b)
+	}
+
+	// Capture local keys before connecting Google Drive.
+	vSwitchBefore, err := st.Version(context.Background(), started.A.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, vBlobBefore, err := st.LiveBlob(context.Background(), acct, "ps3", "BLUS00001", "SAVEAUTO")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var localKeys []string
+	for _, p := range append(append([]store.Part{}, vSwitchBefore.Parts...), vBlobBefore.Parts...) {
+		localKeys = append(localKeys, p.Key)
+		if _, err := local.Stat(context.Background(), p.Key); err != nil {
+			t.Fatalf("expected local key %s before connect: %v", p.Key, err)
+		}
+	}
+
+	// 2. Connect Google Drive: move should start immediately on connect without a separate /storage/move call.
+	resp, b = do("POST", base+"/storage/oauth",
+		bytes.NewReader([]byte(`{"provider":"gdrive","code":"good-code","redirect_uri":"https://openpak.org/cb"}`)), nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("oauth connect = %d %s", resp.StatusCode, b)
+	}
+	var connResp struct {
+		Storage struct {
+			MoveState string `json:"move_state"`
+		} `json:"storage"`
+	}
+	_ = json.Unmarshal(b, &connResp)
+	if !strings.HasPrefix(connResp.Storage.MoveState, "moving") && !strings.HasPrefix(connResp.Storage.MoveState, "done:") {
+		t.Fatalf("expected auto-move to start on connect, got move_state=%q", connResp.Storage.MoveState)
+	}
+
+	// 3. Wait for auto-move to complete.
+	deadline := time.Now().Add(10 * time.Second)
+	var finalState string
+	for time.Now().Before(deadline) {
+		stRow, err := st.Settings(context.Background(), acct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		finalState = stRow.MoveState
+		if strings.HasPrefix(finalState, "done:") || strings.HasPrefix(finalState, "failed:") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if finalState != "done: 2 versions" {
+		t.Fatalf("auto-move final state = %q, want %q", finalState, "done: 2 versions")
+	}
+
+	// 4. Verify allowance usage is 0, all local blobs were removed from OpenPak storage, and Drive copies are encrypted & readable.
+	used, _, err := st.Usage(context.Background(), acct, blob.Local)
+	if err != nil || used != 0 {
+		t.Fatalf("local usage after auto-move = %d (err=%v), want 0", used, err)
+	}
+	for _, k := range localKeys {
+		if _, err := local.Stat(context.Background(), k); err == nil {
+			t.Fatalf("local blob %s still exists after auto-move", k)
+		}
+		if cipher := fg.dataCopy(k); !bytes.HasPrefix(cipher, []byte(blob.EncMagic)) {
+			t.Fatalf("drive blob %s missing or not encrypted (len=%d)", k, len(cipher))
+		}
+	}
+
+	resp, gotSwitch := do("GET", fmt.Sprintf("%s/versions/%d", base, started.A.ID), nil, nil)
+	if resp.StatusCode != 200 || !bytes.Equal(gotSwitch, saveBytes) {
+		t.Fatalf("download switch save from Drive = %d %q", resp.StatusCode, gotSwitch)
+	}
+	resp, gotBlob := do("GET", base+"/blobs/ps3/BLUS00001/SAVEAUTO", nil, nil)
+	if resp.StatusCode != 200 || !bytes.Equal(gotBlob, blobBytes) {
+		t.Fatalf("download ps3 blob from Drive = %d %q", resp.StatusCode, gotBlob)
+	}
 }

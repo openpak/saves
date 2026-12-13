@@ -10,7 +10,7 @@
 //	                               unset derives a key from SAVES_CREDENTIAL_KEY
 //	SAVES_BLOB_ENCRYPTION_KEY_OLD  comma-separated previous blob encryption keys accepted during key rotation
 //	SAVES_LOCAL_DIR        legacy file directory, imported into Postgres at start and kept (default /app/data)
-//	SAVES_ALLOWANCE_BYTES  OpenPak-hosted bytes per account (default 1073741824, 1 GiB, alpha phase)
+//	SAVES_ALLOWANCE_BYTES  OpenPak-hosted bytes per account (default 26214400, 25 MiB)
 //	SAVES_UPLOAD_HOST      console-facing blob hosts the adapter forwards here
 //	SAVES_DOWNLOAD_HOST      (defaults: scsi-upload.lp1.scsi.srv.nintendo.net, scsi-download.lp1.scsi.srv.nintendo.net)
 //	SAVES_SWITCH_TITLES    comma-separated title ids whose Switch policy is ALL_OK; empty allows every title
@@ -79,7 +79,7 @@ func main() {
 	}
 	log.Printf("saves: blob storage is Postgres (%d objects, %d bytes); import from %s: %d files / %d bytes found, %d copied, %d already there, %d differ (database kept); files left in place",
 		res.DBFiles, res.DBBytes, env("SAVES_LOCAL_DIR", "/app/data"), res.Files, res.Bytes, res.Imported, res.Skipped, res.Differs)
-	allowance, _ := strconv.ParseInt(env("SAVES_ALLOWANCE_BYTES", "1073741824"), 10, 64)
+	allowance, _ := strconv.ParseInt(env("SAVES_ALLOWANCE_BYTES", "26214400"), 10, 64)
 	// Off by default: player storage on this host's own network is an administrator's choice.
 	blob.AllowPrivateStorage = os.Getenv("SAVES_ALLOW_PRIVATE_STORAGE") != ""
 	if n, err := st.ClearRunningMoves(context.Background()); err == nil && n > 0 {
