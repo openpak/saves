@@ -14,12 +14,13 @@ import (
 
 // Kinds of storage a player can connect. The name is what the settings row records.
 const (
-	KindS3       = "s3"
-	KindWebDAV   = "webdav"
-	KindGoogle   = "gdrive"
-	KindOneDrive = "onedrive"
-	KindDropbox  = "dropbox"
-	KindPCloud   = "pcloud"
+	KindS3        = "s3"
+	KindWebDAV    = "webdav"
+	KindGoogle    = "gdrive"
+	KindOneDrive  = "onedrive"
+	KindDropbox   = "dropbox"
+	KindPCloud    = "pcloud"
+	KindNextcloud = "nextcloud"
 )
 
 // Config is everything a connected storage needs, sealed at rest as one blob. Exactly one of
@@ -58,16 +59,18 @@ type Providers struct {
 	PCloudClientID, PCloudClientSecret       string
 }
 
-// Public says which kinds this deployment offers to players. Only automated OAuth drives are
-// offered in the UI; manual S3/WebDAV backends stay wired for existing connections only.
+// Public says which kinds this deployment offers to players. Only automated drives (OAuth
+// clouds and Nextcloud Login Flow v2) are offered in the UI; manual S3/WebDAV backends stay
+// wired for existing connections only.
 func (p Providers) Public() map[string]bool {
 	return map[string]bool{
-		KindS3:       false,
-		KindWebDAV:   false,
-		KindGoogle:   p.GoogleClientID != "",
-		KindOneDrive: p.MicrosoftClientID != "",
-		KindDropbox:  p.DropboxClientID != "",
-		KindPCloud:   p.PCloudClientID != "",
+		KindS3:        false,
+		KindWebDAV:    false,
+		KindGoogle:    p.GoogleClientID != "",
+		KindOneDrive:  p.MicrosoftClientID != "",
+		KindDropbox:   p.DropboxClientID != "",
+		KindPCloud:    p.PCloudClientID != "",
+		KindNextcloud: true,
 	}
 }
 
@@ -80,7 +83,7 @@ func (c Config) Describe() map[string]any {
 			out["endpoint"], out["region"], out["bucket"], out["prefix"], out["access_key"] = c.S3.Endpoint, c.S3.Region, c.S3.Bucket, c.S3.Prefix, c.S3.AccessKey
 			out["path_style"], out["insecure"] = c.S3.PathStyle, c.S3.Insecure
 		}
-	case KindWebDAV:
+	case KindWebDAV, KindNextcloud:
 		if c.WebDAV != nil {
 			out["url"], out["username"] = c.WebDAV.URL, c.WebDAV.Username
 		}
@@ -106,9 +109,9 @@ func (c Config) LocationID() string {
 		if c.S3 != nil {
 			return fmt.Sprintf("s3:%s/%s/%s", c.S3.Endpoint, c.S3.Bucket, strings.Trim(c.S3.Prefix, "/"))
 		}
-	case KindWebDAV:
+	case KindWebDAV, KindNextcloud:
 		if c.WebDAV != nil {
-			return "webdav:" + strings.TrimRight(c.WebDAV.URL, "/")
+			return c.Kind + ":" + strings.TrimRight(c.WebDAV.URL, "/")
 		}
 	case KindGoogle, KindOneDrive, KindDropbox, KindPCloud:
 		if c.OAuth != nil {
@@ -126,7 +129,7 @@ func NewBackend(cfg Config, p Providers) (Backend, error) {
 			return nil, errors.New("no S3 settings")
 		}
 		return NewS3(*cfg.S3)
-	case KindWebDAV:
+	case KindWebDAV, KindNextcloud:
 		if cfg.WebDAV == nil {
 			return nil, errors.New("no WebDAV settings")
 		}

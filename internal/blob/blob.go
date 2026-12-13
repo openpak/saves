@@ -228,6 +228,11 @@ func (s *s3) PresignGet(ctx context.Context, key string, ttl time.Duration) (str
 
 // ---- sealed settings ----
 
+// SealBytes and OpenBytes protect an opaque payload with AES-256-GCM under key.
+func SealBytes(key, pt []byte) ([]byte, error) { return sealBytes(key, pt) }
+
+func OpenBytes(key, sealed []byte) ([]byte, error) { return openBytes(key, sealed) }
+
 // sealBytes and openBytes protect a settings blob with AES-256-GCM under the deployment's key.
 func sealBytes(key, pt []byte) ([]byte, error) {
 	gcm, err := gcmOf(key)

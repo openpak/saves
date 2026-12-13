@@ -1050,3 +1050,78 @@ func TestPCloudBackend(t *testing.T) {
 		t.Fatalf("pcloud idempotent delete: %v", err)
 	}
 }
+
+func TestNextcloudLoginFlowV2(t *testing.T) {
+	// Private hosts must be refused before any network request when AllowPrivateStorage is false.
+	if _, err := StartNextcloudLogin(context.Background(), "https://127.0.0.1"); err == nil {
+		t.Fatal("private Nextcloud host must be refused")
+	}
+
+	allowLocal(t)
+	var approved atomic.Bool
+	dav := &webdav.Handler{
+		Prefix:     "/remote.php/dav/files/alice",
+		FileSystem: webdav.NewMemFS(),
+		LockSystem: webdav.NewMemLS(),
+	}
+	var srvURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /index.php/login/v2", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != nextcloudUserAgent {
+			w.WriteHeader(400)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"poll": map[string]any{
+				"token":    "nc-poll-tok",
+				"endpoint": srvURL + "/index.php/login/v2/poll",
+			},
+			"login": srvURL + "/index.php/login/v2/flow/abc",
+		})
+	})
+	mux.HandleFunc("POST /index.php/login/v2/poll", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.Form.Get("token") != "nc-poll-tok" {
+			w.WriteHeader(400)
+			return
+		}
+		if !approved.Load() {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"server":      srvURL,
+			"loginName":   "alice",
+			"appPassword": "minted-app-password",
+		})
+	})
+	mux.HandleFunc("/remote.php/dav/files/alice/", func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "alice" || p != "minted-app-password" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		dav.ServeHTTP(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	srvURL = srv.URL
+
+	ctx := context.Background()
+	flow, err := StartNextcloudLogin(ctx, srvURL)
+	if err != nil || flow.PollToken != "nc-poll-tok" {
+		t.Fatalf("start nextcloud: %+v %v", flow, err)
+	}
+	if _, ready, err := PollNextcloudLogin(ctx, flow.PollEndpoint, flow.PollToken); err != nil || ready {
+		t.Fatalf("expected pending before approval, got ready=%v err=%v", ready, err)
+	}
+	approved.Store(true)
+	wc, ready, err := PollNextcloudLogin(ctx, flow.PollEndpoint, flow.PollToken)
+	if err != nil || !ready || wc == nil || wc.Username != "alice" || !strings.HasSuffix(wc.URL, "/remote.php/dav/files/alice/OpenPak") {
+		t.Fatalf("approved poll: %+v ready=%v err=%v", wc, ready, err)
+	}
+	cfg := Config{Kind: KindNextcloud, WebDAV: wc}
+	if _, err := Test(ctx, cfg, Providers{}); err != nil {
+		t.Fatalf("nextcloud webdav test: %v", err)
+	}
+}

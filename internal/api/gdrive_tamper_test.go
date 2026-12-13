@@ -942,3 +942,186 @@ func TestGoogleDriveConnectAutoMovesLocalSaves(t *testing.T) {
 		t.Fatalf("download ps3 blob from Drive = %d %q", resp.StatusCode, gotBlob)
 	}
 }
+
+func TestSwitchDriveTransfersDeletesOldAndDisconnects(t *testing.T) {
+	dbURL := requireDB(t)
+	st, err := store.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	fg := newFakeGDrive(t)
+
+	// Fake Dropbox server as the destination drive.
+	var dbxMu sync.Mutex
+	dbxFiles := map[string][]byte{}
+	dbxMux := http.NewServeMux()
+	dbxMux.HandleFunc("POST /oauth2/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "dbx-at", "refresh_token": "dbx-rt", "expires_in": 3600})
+	})
+	dbxMux.HandleFunc("POST /2/users/get_current_account", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"email": "player@dropbox.test"})
+	})
+	dbxMux.HandleFunc("POST /2/files/upload", func(w http.ResponseWriter, r *http.Request) {
+		var arg struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal([]byte(r.Header.Get("Dropbox-API-Arg")), &arg)
+		b, _ := io.ReadAll(r.Body)
+		dbxMu.Lock()
+		dbxFiles[arg.Path] = b
+		dbxMu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"size": len(b)})
+	})
+	dbxMux.HandleFunc("POST /2/files/download", func(w http.ResponseWriter, r *http.Request) {
+		var arg struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal([]byte(r.Header.Get("Dropbox-API-Arg")), &arg)
+		dbxMu.Lock()
+		b, ok := dbxFiles[arg.Path]
+		dbxMu.Unlock()
+		if !ok {
+			w.WriteHeader(409)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		_, _ = w.Write(b)
+	})
+	dbxMux.HandleFunc("POST /2/files/delete_v2", func(w http.ResponseWriter, r *http.Request) {
+		var arg struct {
+			Path string `json:"path"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&arg)
+		dbxMu.Lock()
+		delete(dbxFiles, arg.Path)
+		dbxMu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"path_lower": arg.Path}})
+	})
+	dbxSrv := httptest.NewServer(dbxMux)
+	defer dbxSrv.Close()
+	oldDT, oldDA, oldDC := blob.DropboxTokenURL, blob.DropboxAPI, blob.DropboxContentAPI
+	blob.DropboxTokenURL, blob.DropboxAPI, blob.DropboxContentAPI = dbxSrv.URL+"/oauth2/token", dbxSrv.URL, dbxSrv.URL
+	t.Cleanup(func() { blob.DropboxTokenURL, blob.DropboxAPI, blob.DropboxContentAPI = oldDT, oldDA, oldDC })
+
+	local, err := blob.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key1 := bytes.Repeat([]byte{0x55}, 32)
+	credKey := []byte("0123456789abcdef0123456789abcdef")
+
+	svc := &service.Service{
+		Store:         st,
+		Local:         local,
+		Allowance:     16 << 20,
+		CredentialKey: credKey,
+		BlobKeys:      blob.KeyRing{Primary: key1},
+		Providers: blob.Providers{
+			GoogleClientID: "gid", GoogleClientSecret: "gsec",
+			DropboxClientID: "did", DropboxClientSecret: "dsec",
+		},
+		URLKey:        []byte("url-secret-key"),
+		BlobRetention: map[string]int{"ps3": 1, "default": 1},
+		BlobMax:       16 << 20,
+		UploadHost:    "up.test",
+		DownloadHost:  "down.test",
+	}
+	mux := http.NewServeMux()
+	(&api.Server{Svc: svc, Key: "internal"}).Register(mux)
+	(&switchscsi.Server{Svc: svc}).Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	acct := fmt.Sprintf("acct-switch-%d", time.Now().UnixNano())
+	base := "/internal/accounts/" + acct
+	do := func(method, path string, body io.Reader, hdr map[string]string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Internal-Key", "internal")
+		if r, ok := body.(*bytes.Reader); ok {
+			req.ContentLength = int64(r.Len())
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, b
+	}
+
+	// 1. Connect Google Drive and upload a save directly onto Google Drive.
+	resp, b := do("POST", base+"/storage/oauth",
+		bytes.NewReader([]byte(`{"provider":"gdrive","code":"good-code","redirect_uri":"https://openpak.org/cb"}`)), nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("connect gdrive: %d %s", resp.StatusCode, b)
+	}
+	iconBytes := []byte("PNGICON")
+	saveBytes := []byte("save-lives-on-gdrive-then-switches-to-dropbox")
+	resp, b = do("PUT", base+"/blobs/ps3/BLUS00002/SAVESW", bytes.NewReader(append(append([]byte{}, iconBytes...), saveBytes...)), putHdr(iconBytes, saveBytes, `{"title":"Switch"}`))
+	if resp.StatusCode != 200 {
+		t.Fatalf("put blob on gdrive: %d %s", resp.StatusCode, b)
+	}
+	_, vBefore, err := st.LiveBlob(context.Background(), acct, "ps3", "BLUS00002", "SAVESW")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for _, p := range vBefore.Parts {
+		keys = append(keys, p.Key)
+		if fg.dataCopy(p.Key) == nil {
+			t.Fatalf("expected key %s on gdrive before switch", p.Key)
+		}
+	}
+
+	// 2. Switch to Dropbox: should immediately transfer from Google Drive -> Dropbox, delete from Google Drive, and clear prev_config.
+	resp, b = do("POST", base+"/storage/oauth",
+		bytes.NewReader([]byte(`{"provider":"dropbox","code":"dbx-code","redirect_uri":"https://openpak.org/cb"}`)), nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("switch to dropbox: %d %s", resp.StatusCode, b)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	var stRow *store.Settings
+	for time.Now().Before(deadline) {
+		stRow, err = st.Settings(context.Background(), acct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(stRow.MoveState, "done:") || strings.HasPrefix(stRow.MoveState, "failed:") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if stRow.MoveState != "done: 1 versions" {
+		t.Fatalf("switch final state = %q, want %q", stRow.MoveState, "done: 1 versions")
+	}
+	if stRow.Kind != blob.KindDropbox || stRow.PrevKind != "" || len(stRow.PrevConfig) != 0 {
+		t.Fatalf("old drive not disconnected after switch: kind=%q prev_kind=%q prev_len=%d", stRow.Kind, stRow.PrevKind, len(stRow.PrevConfig))
+	}
+
+	// 3. Verify all old files were deleted from Google Drive and new encrypted copies live on Dropbox and read back cleanly.
+	for _, k := range keys {
+		if fg.dataCopy(k) != nil {
+			t.Fatalf("old gdrive file %s was not deleted after switch", k)
+		}
+		dbxMu.Lock()
+		c := dbxFiles["/"+k]
+		dbxMu.Unlock()
+		if !bytes.HasPrefix(c, []byte(blob.EncMagic)) {
+			t.Fatalf("dropbox file /%s missing or not encrypted", k)
+		}
+	}
+	resp, got := do("GET", base+"/blobs/ps3/BLUS00002/SAVESW", nil, nil)
+	if resp.StatusCode != 200 || !bytes.Equal(got, saveBytes) {
+		t.Fatalf("read back from dropbox after switch = %d %q", resp.StatusCode, got)
+	}
+}

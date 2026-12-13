@@ -3,6 +3,11 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.9.0 — 2026-12-13
+
+- **Single connected drive with automatic drive-to-drive transfer:** accounts have at most one connected drive at a time; connecting a different drive automatically transfers all saves from the old drive (and any OpenPak-hosted allowance) to the new drive (verified by read-back), deletes the old copies from the old drive as each version completes, and disconnects/clears the old drive's credentials automatically once empty. Switching again mid-transfer is refused with HTTP `409`.
+- **Nextcloud Login Flow v2:** added automated browser-approval Nextcloud connection (`POST /internal/accounts/{account}/storage/nextcloud/start` and `/poll`, `kind="nextcloud"`), always enabled in `/internal/storage/kinds` with SSRF checks on every URL and redirect hop. Mints a dedicated Nextcloud App Password automatically and stores encrypted saves under `/OpenPak`.
+
 ## v0.8.0 — 2026-12-13
 
 - **Dropbox & pCloud automated cloud drives:** added sandboxed App folder OAuth2 backends for Dropbox (`SAVES_DROPBOX_CLIENT_ID` / `SAVES_DROPBOX_CLIENT_SECRET`, chunked upload sessions, offline refresh tokens) and pCloud (`SAVES_PCLOUD_CLIENT_ID` / `SAVES_PCLOUD_CLIENT_SECRET`, US/EU region routing via allowlisted `locationid`, streaming `nopartial=1` uploads). Both receive the same server-side AEAD encryption, tamper verification, and automatic migration on connect as Google Drive.

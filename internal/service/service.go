@@ -45,8 +45,9 @@ type Service struct {
 	BlobRetention map[string]int
 	BlobMax       int64 // largest neutral blob (icon + data) accepted, 0 = no limit
 
-	backendsMu sync.Mutex
-	backends   map[string]cachedBackend
+	backendsMu   sync.Mutex
+	backends     map[string]cachedBackend
+	prevBackends map[string]cachedBackend
 
 	movesMu sync.Mutex
 	moving  map[string]bool
@@ -67,11 +68,23 @@ func (s *Service) blobKeyRing() *blob.KeyRing {
 	return &s.BlobKeys
 }
 
-// InvalidateBackend evicts any cached remote storage client for account.
+// InvalidateBackend evicts any cached remote storage clients for account.
 func (s *Service) InvalidateBackend(account string) {
 	s.backendsMu.Lock()
 	if s.backends != nil {
 		delete(s.backends, account)
+	}
+	if s.prevBackends != nil {
+		delete(s.prevBackends, account)
+	}
+	s.backendsMu.Unlock()
+}
+
+// InvalidatePrevBackend evicts only the temporary previous-drive client for account.
+func (s *Service) InvalidatePrevBackend(account string) {
+	s.backendsMu.Lock()
+	if s.prevBackends != nil {
+		delete(s.prevBackends, account)
 	}
 	s.backendsMu.Unlock()
 }
@@ -114,10 +127,22 @@ func (s *Service) BackendAt(ctx context.Context, account string, loc store.Locat
 	if err != nil {
 		return nil, err
 	}
-	if loc.ID != "" && cfg.LocationID() != loc.ID {
-		return nil, fmt.Errorf("this version lives in %s, and the connected storage is %s: reconnect that storage to reach it", loc.ID, cfg.LocationID())
+	if loc.ID == "" && cfg.Kind == loc.Backend || loc.ID != "" && cfg.LocationID() == loc.ID {
+		return s.open(account, st, cfg)
 	}
-	return s.open(account, st, cfg)
+	// During a drive-to-drive switch, the old drive stays reachable until every version has
+	// transferred off it and its credentials are cleared.
+	if len(st.PrevConfig) > 0 {
+		if prevCfg, perr := blob.OpenConfig(s.CredentialKey, st.PrevConfig); perr == nil {
+			if (loc.ID == "" && prevCfg.Kind == loc.Backend) || (loc.ID != "" && prevCfg.LocationID() == loc.ID) {
+				return s.openPrev(account, st, prevCfg)
+			}
+		}
+	}
+	if loc.ID == "" {
+		return s.open(account, st, cfg)
+	}
+	return nil, fmt.Errorf("this version lives in %s, and the connected storage is %s: reconnect that storage to reach it", loc.ID, cfg.LocationID())
 }
 
 // open builds or returns a cached backend from settings and keeps its credential current: a
@@ -170,6 +195,54 @@ func (s *Service) open(account string, st *store.Settings, cfg blob.Config) (blo
 		return cached.b, nil
 	}
 	s.backends[account] = cachedBackend{cfgHash: cfgSum, b: b}
+	s.backendsMu.Unlock()
+	return b, nil
+}
+
+func (s *Service) openPrev(account string, st *store.Settings, cfg blob.Config) (blob.Backend, error) {
+	cfgSum := sha256.Sum256(st.PrevConfig)
+	s.backendsMu.Lock()
+	if cached, ok := s.prevBackends[account]; ok && cached.cfgHash == cfgSum {
+		s.backendsMu.Unlock()
+		return cached.b, nil
+	}
+	s.backendsMu.Unlock()
+
+	b, err := blob.NewBackend(cfg, s.Providers)
+	if err != nil {
+		return nil, err
+	}
+	if r, ok := b.(blob.Rotator); ok {
+		seen := st.PrevConfig
+		r.OnRotate(func(oc blob.OAuthConfig) {
+			cfg.OAuth = &oc
+			sealed, err := blob.SealConfig(s.CredentialKey, cfg)
+			if err != nil {
+				return
+			}
+			if err := s.Store.UpdatePrevConfig(context.Background(), account, seen, sealed); err != nil {
+				return
+			}
+			prevSum := sha256.Sum256(seen)
+			newSum := sha256.Sum256(sealed)
+			seen = sealed
+			s.backendsMu.Lock()
+			if c, ok := s.prevBackends[account]; ok && c.cfgHash == prevSum {
+				c.cfgHash = newSum
+				s.prevBackends[account] = c
+			}
+			s.backendsMu.Unlock()
+		})
+	}
+	s.backendsMu.Lock()
+	if s.prevBackends == nil {
+		s.prevBackends = map[string]cachedBackend{}
+	}
+	if cached, ok := s.prevBackends[account]; ok && cached.cfgHash == cfgSum {
+		s.backendsMu.Unlock()
+		return cached.b, nil
+	}
+	s.prevBackends[account] = cachedBackend{cfgHash: cfgSum, b: b}
 	s.backendsMu.Unlock()
 	return b, nil
 }
@@ -241,6 +314,12 @@ func (s *Service) releaseMove(account string) {
 	s.movesMu.Unlock()
 }
 
+func (s *Service) IsMoving(account string) bool {
+	s.movesMu.Lock()
+	defer s.movesMu.Unlock()
+	return s.moving[account]
+}
+
 // StartMove launches Move in the background unless one is already running for account.
 // It records move_state="moving" synchronously before returning so callers see it immediately.
 func (s *Service) StartMove(account string, toAllowance, localOnly bool) bool {
@@ -259,6 +338,14 @@ func (s *Service) StartMove(account string, toAllowance, localOnly bool) bool {
 // the background, freeing the bytes from OpenPak's own storage once each copy is verified.
 func (s *Service) StartMoveLocal(account string) bool {
 	return s.StartMove(account, false, true)
+}
+
+// StartTransferToConnected moves every save not yet at the active connected drive (both
+// OpenPak-hosted saves and saves from a previous drive being switched away from) onto the
+// connected drive, deleting each source copy once verified and disconnecting the old drive
+// when done.
+func (s *Service) StartTransferToConnected(account string) bool {
+	return s.StartMove(account, false, false)
 }
 
 // Move copies every live version that is not already at the destination into it, verifies each
@@ -362,6 +449,23 @@ func (s *Service) runMove(account string, toAllowance, localOnly bool) {
 			}
 		}
 		_ = s.Store.SetMoveState(ctx, account, fmt.Sprintf("moving: %d of %d", i+1, len(vs)))
+	}
+	// If this transfer was part of a drive-to-drive switch, disconnect the old drive as soon as
+	// no live versions remain on it.
+	if !toAllowance {
+		if st, serr := s.Store.Settings(ctx, account); serr == nil && len(st.PrevConfig) > 0 {
+			if prevCfg, perr := blob.OpenConfig(s.CredentialKey, st.PrevConfig); perr == nil {
+				prevLoc := store.Location{Backend: prevCfg.Kind, ID: prevCfg.LocationID()}
+				if left, cerr := s.Store.CountLiveAtLocation(ctx, account, prevLoc); cerr == nil && left == 0 {
+					if err := s.Store.ClearPrevSettings(ctx, account); err != nil {
+						log.Printf("[saves] move %s: clearing previous drive: %v", account, err)
+					} else {
+						s.InvalidatePrevBackend(account)
+						s.Store.Audit(ctx, account, "storage_switch_complete", map[string]any{"from": prevLoc.ID, "to": dstLoc.ID, "versions": len(vs)})
+					}
+				}
+			}
+		}
 	}
 	s.Store.Audit(ctx, account, "move", map[string]any{"versions": len(vs), "to": dstLoc.ID})
 	_ = s.Store.SetMoveState(ctx, account, fmt.Sprintf("done: %d versions", len(vs)))

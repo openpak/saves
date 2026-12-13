@@ -73,6 +73,8 @@ CREATE TABLE IF NOT EXISTS storage_settings (
 	move_state   text NOT NULL DEFAULT '',
 	updated_at   timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE storage_settings ADD COLUMN IF NOT EXISTS prev_kind   text  NOT NULL DEFAULT '';
+ALTER TABLE storage_settings ADD COLUMN IF NOT EXISTS prev_config bytea;
 CREATE TABLE IF NOT EXISTS audit (
 	id         bigserial PRIMARY KEY,
 	account_id text NOT NULL,
@@ -188,6 +190,8 @@ type Settings struct {
 	AccountID  string
 	Kind       string
 	Config     []byte // encrypted; package blob decrypts
+	PrevKind   string // temporary previous drive during a drive-to-drive transfer; cleared once empty
+	PrevConfig []byte
 	LastTestAt *time.Time
 	LastTestOK *bool
 	LastError  string
@@ -805,6 +809,15 @@ func (s *Store) LiveVersions(ctx context.Context, account, backend string) ([]Ve
 	return vs, nil
 }
 
+// CountLiveAtLocation counts live versions an account still holds at loc.
+func (s *Store) CountLiveAtLocation(ctx context.Context, account string, loc Location) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM versions v JOIN saves s ON s.id=v.save_id
+		WHERE s.account_id=$1 AND v.status='live' AND v.backend=$2 AND (v.location=$3 OR v.location='')`,
+		account, loc.Backend, loc.ID).Scan(&n)
+	return n, err
+}
+
 // LiveVersionsElsewhere lists every live version of an account that is not already stored at
 // loc: what a move has left to do, and the reason a move can simply be run again.
 func (s *Store) LiveVersionsElsewhere(ctx context.Context, account string, loc Location) ([]Version, error) {
@@ -883,8 +896,8 @@ func (s *Store) SetPartKey(ctx context.Context, id int64, key string) error {
 
 func (s *Store) Settings(ctx context.Context, account string) (*Settings, error) {
 	st := &Settings{}
-	err := s.db.QueryRowContext(ctx, `SELECT account_id, kind, config, last_test_at, last_test_ok, last_error, move_state, updated_at FROM storage_settings WHERE account_id=$1`, account).
-		Scan(&st.AccountID, &st.Kind, &st.Config, &st.LastTestAt, &st.LastTestOK, &st.LastError, &st.MoveState, &st.UpdatedAt)
+	err := s.db.QueryRowContext(ctx, `SELECT account_id, kind, config, prev_kind, prev_config, last_test_at, last_test_ok, last_error, move_state, updated_at FROM storage_settings WHERE account_id=$1`, account).
+		Scan(&st.AccountID, &st.Kind, &st.Config, &st.PrevKind, &st.PrevConfig, &st.LastTestAt, &st.LastTestOK, &st.LastError, &st.MoveState, &st.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound
 	}
@@ -910,8 +923,34 @@ func (s *Store) AllSettings(ctx context.Context) ([]Settings, error) {
 }
 
 func (s *Store) PutSettings(ctx context.Context, account, kind string, config []byte) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO storage_settings (account_id, kind, config) VALUES ($1,$2,$3)
-		ON CONFLICT (account_id) DO UPDATE SET kind=$2, config=$3, last_test_at=NULL, last_test_ok=NULL, last_error='', move_state='', updated_at=now()`, account, kind, config)
+	return s.PutSettingsWithPrev(ctx, account, kind, config, "", nil)
+}
+
+// PutSettingsWithPrev stores the single active storage for account, optionally keeping the
+// previous drive's credentials temporarily while a drive-to-drive transfer finishes.
+func (s *Store) PutSettingsWithPrev(ctx context.Context, account, kind string, config []byte, prevKind string, prevConfig []byte) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO storage_settings (account_id, kind, config, prev_kind, prev_config) VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (account_id) DO UPDATE SET kind=$2, config=$3, prev_kind=$4, prev_config=$5, last_test_at=NULL, last_test_ok=NULL, last_error='', move_state='', updated_at=now()`,
+		account, kind, config, prevKind, prevConfig)
+	return err
+}
+
+// UpdatePrevConfig replaces the sealed temporary previous-drive credentials during a transfer
+// (e.g. if OneDrive rotates its refresh token while copying out).
+func (s *Store) UpdatePrevConfig(ctx context.Context, account string, old, sealed []byte) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE storage_settings SET prev_config=$2 WHERE account_id=$1 AND prev_config=$3`, account, sealed, old)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ClearPrevSettings drops the temporary previous-drive credentials once all saves have left it.
+func (s *Store) ClearPrevSettings(ctx context.Context, account string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE storage_settings SET prev_kind='', prev_config=NULL WHERE account_id=$1`, account)
 	return err
 }
 

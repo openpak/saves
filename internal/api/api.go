@@ -24,6 +24,7 @@ import (
 	"archive/zip"
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +63,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	a("GET /internal/storage/kinds", s.kinds)
 	a("GET /internal/storage/oauth/{provider}/url", s.oauthURL)
 	a("POST /internal/accounts/{account}/storage/oauth", s.oauthConnect)
+	a("POST /internal/accounts/{account}/storage/nextcloud/start", s.nextcloudStart)
+	a("POST /internal/accounts/{account}/storage/nextcloud/poll", s.nextcloudPoll)
 	s.registerBlobs(a)
 }
 
@@ -422,23 +425,24 @@ func (s *Server) wipeAccount(w http.ResponseWriter, r *http.Request) {
 // ---- storage settings ----
 
 type storageJSON struct {
-	Connected  bool       `json:"connected"`
-	Kind       string     `json:"kind,omitempty"`
-	Endpoint   string     `json:"endpoint,omitempty"`
-	Region     string     `json:"region,omitempty"`
-	Bucket     string     `json:"bucket,omitempty"`
-	Prefix     string     `json:"prefix,omitempty"`
-	AccessKey  string     `json:"access_key,omitempty"`
-	PathStyle  bool       `json:"path_style,omitempty"`
-	Insecure   bool       `json:"insecure,omitempty"`
-	URL        string     `json:"url,omitempty"`      // webdav
-	Username   string     `json:"username,omitempty"` // webdav
-	Account    string     `json:"account,omitempty"`  // oauth: the e-mail the provider reported
-	LastTestAt *time.Time `json:"last_test_at,omitempty"`
-	LastTestOK *bool      `json:"last_test_ok,omitempty"`
-	LastError  string     `json:"last_error,omitempty"`
-	MoveState  string     `json:"move_state,omitempty"`
-	Usage      struct {
+	Connected     bool       `json:"connected"`
+	Kind          string     `json:"kind,omitempty"`
+	Endpoint      string     `json:"endpoint,omitempty"`
+	Region        string     `json:"region,omitempty"`
+	Bucket        string     `json:"bucket,omitempty"`
+	Prefix        string     `json:"prefix,omitempty"`
+	AccessKey     string     `json:"access_key,omitempty"`
+	PathStyle     bool       `json:"path_style,omitempty"`
+	Insecure      bool       `json:"insecure,omitempty"`
+	URL           string     `json:"url,omitempty"`            // webdav / nextcloud
+	Username      string     `json:"username,omitempty"`       // webdav / nextcloud
+	Account       string     `json:"account,omitempty"`        // oauth: the e-mail the provider reported
+	SwitchingFrom string     `json:"switching_from,omitempty"` // previous drive kind still being drained
+	LastTestAt    *time.Time `json:"last_test_at,omitempty"`
+	LastTestOK    *bool      `json:"last_test_ok,omitempty"`
+	LastError     string     `json:"last_error,omitempty"`
+	MoveState     string     `json:"move_state,omitempty"`
+	Usage         struct {
 		AllowanceUsed int64 `json:"allowance_used"`
 		Allowance     int64 `json:"allowance"`
 		Total         int64 `json:"total"`
@@ -459,7 +463,7 @@ func (s *Server) storageView(ctx context.Context, account string) (storageJSON, 
 	if err != nil {
 		return out, err
 	}
-	out.Connected, out.Kind = true, st.Kind
+	out.Connected, out.Kind, out.SwitchingFrom = true, st.Kind, st.PrevKind
 	out.LastTestAt, out.LastTestOK, out.LastError, out.MoveState = st.LastTestAt, st.LastTestOK, st.LastError, st.MoveState
 	if cfg, err := blob.OpenConfig(s.Svc.CredentialKey, st.Config); err == nil {
 		out.Kind = cfg.Kind
@@ -513,9 +517,39 @@ func (s *Server) putStorage(w http.ResponseWriter, r *http.Request) {
 }
 
 // storeTested is the common tail of every connect: test, seal, store, report.
+// An account has at most one active drive at a time. When switching from another drive that
+// still holds live saves, the previous drive's credentials are kept temporarily until every
+// save transfers over and is deleted from the old drive, then cleared automatically.
 func (s *Server) storeTested(w http.ResponseWriter, r *http.Request, account string, cfg blob.Config) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
+	if s.Svc.IsMoving(account) {
+		jsonErr(w, http.StatusConflict, "a storage transfer is already running; wait for it to finish before switching drives")
+		return
+	}
+	var prevKind string
+	var prevConfig []byte
+	if oldSt, err := s.Svc.Store.Settings(ctx, account); err == nil {
+		if strings.HasPrefix(oldSt.MoveState, "moving") {
+			jsonErr(w, http.StatusConflict, "a storage transfer is already running; wait for it to finish before switching drives")
+			return
+		}
+		if oldCfg, oerr := blob.OpenConfig(s.Svc.CredentialKey, oldSt.Config); oerr == nil {
+			sameDest := oldCfg.LocationID() == cfg.LocationID()
+			if len(oldSt.PrevConfig) > 0 && !sameDest {
+				jsonErr(w, http.StatusConflict, "finish transferring saves from your previous drive before switching to another drive")
+				return
+			}
+			if sameDest {
+				prevKind, prevConfig = oldSt.PrevKind, oldSt.PrevConfig
+			} else {
+				oldLoc := store.Location{Backend: oldCfg.Kind, ID: oldCfg.LocationID()}
+				if n, cerr := s.Svc.Store.CountLiveAtLocation(ctx, account, oldLoc); cerr == nil && n > 0 {
+					prevKind, prevConfig = oldCfg.Kind, oldSt.Config
+				}
+			}
+		}
+	}
 	warning, err := blob.Test(ctx, cfg, s.Svc.Providers)
 	if err != nil {
 		jsonOut(w, http.StatusUnprocessableEntity, map[string]any{"error": "storage_test_failed", "detail": err.Error()})
@@ -526,16 +560,18 @@ func (s *Server) storeTested(w http.ResponseWriter, r *http.Request, account str
 		failWith(w, err)
 		return
 	}
-	if err := s.Svc.Store.PutSettings(ctx, account, cfg.Kind, sealed); err != nil {
+	if err := s.Svc.Store.PutSettingsWithPrev(ctx, account, cfg.Kind, sealed, prevKind, prevConfig); err != nil {
 		failWith(w, err)
 		return
 	}
 	s.Svc.InvalidateBackend(account)
 	_ = s.Svc.Store.SetTestResult(ctx, account, true, warning)
 	s.Svc.Store.Audit(ctx, account, "storage_connect", cfg.Describe())
-	// Immediately move any saves still hosted on OpenPak's own storage into the newly connected
-	// storage so our servers don't keep holding data once a player connects their own drive.
-	if vs, err := s.Svc.Store.LiveVersions(ctx, account, blob.Local); err == nil && len(vs) > 0 {
+	// Immediately transfer any saves from the previous drive (and any OpenPak-hosted saves)
+	// onto the new drive, deleting old copies once verified and disconnecting the old drive.
+	if prevKind != "" {
+		s.Svc.StartTransferToConnected(account)
+	} else if vs, err := s.Svc.Store.LiveVersions(ctx, account, blob.Local); err == nil && len(vs) > 0 {
 		s.Svc.StartMoveLocal(account)
 	}
 	v, _ := s.storageView(ctx, account)
@@ -579,6 +615,88 @@ func (s *Server) oauthConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.storeTested(w, r, account, blob.Config{Kind: in.Provider, OAuth: &oc})
+}
+
+type nextcloudFlowState struct {
+	Account  string `json:"account"`
+	Endpoint string `json:"endpoint"`
+	Token    string `json:"token"`
+	Expires  int64  `json:"exp"`
+}
+
+// nextcloudStart initiates Nextcloud Login Flow v2 for account and returns the browser login
+// URL plus an encrypted flow token carrying the poll endpoint and poll secret.
+func (s *Server) nextcloudStart(w http.ResponseWriter, r *http.Request) {
+	account := r.PathValue("account")
+	var in struct {
+		Server string `json:"server"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil || strings.TrimSpace(in.Server) == "" {
+		jsonErr(w, http.StatusBadRequest, "Nextcloud server URL is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	flow, err := blob.StartNextcloudLogin(ctx, in.Server)
+	if err != nil {
+		jsonOut(w, http.StatusUnprocessableEntity, map[string]any{"error": "storage_test_failed", "detail": err.Error()})
+		return
+	}
+	raw, _ := json.Marshal(nextcloudFlowState{
+		Account:  account,
+		Endpoint: flow.PollEndpoint,
+		Token:    flow.PollToken,
+		Expires:  time.Now().Add(20 * time.Minute).Unix(),
+	})
+	sealed, err := blob.SealBytes(s.Svc.CredentialKey, raw)
+	if err != nil {
+		failWith(w, err)
+		return
+	}
+	jsonOut(w, http.StatusOK, map[string]any{
+		"login_url":  flow.LoginURL,
+		"flow_token": base64.RawURLEncoding.EncodeToString(sealed),
+	})
+}
+
+// nextcloudPoll checks whether the player has approved the Nextcloud Login Flow v2 request.
+// Answers 202 {"status":"pending"} while waiting, or tests, stores and auto-moves once ready.
+func (s *Server) nextcloudPoll(w http.ResponseWriter, r *http.Request) {
+	account := r.PathValue("account")
+	var in struct {
+		FlowToken string `json:"flow_token"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in); err != nil || in.FlowToken == "" {
+		jsonErr(w, http.StatusBadRequest, "flow_token is required")
+		return
+	}
+	sealed, err := base64.RawURLEncoding.DecodeString(in.FlowToken)
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, "invalid flow_token")
+		return
+	}
+	pt, err := blob.OpenBytes(s.Svc.CredentialKey, sealed)
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, "invalid flow_token")
+		return
+	}
+	var st nextcloudFlowState
+	if err := json.Unmarshal(pt, &st); err != nil || st.Account != account || time.Now().Unix() > st.Expires {
+		jsonErr(w, http.StatusBadRequest, "Nextcloud login session expired; start again")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	cfg, ready, err := blob.PollNextcloudLogin(ctx, st.Endpoint, st.Token)
+	if err != nil {
+		jsonOut(w, http.StatusUnprocessableEntity, map[string]any{"error": "storage_test_failed", "detail": err.Error()})
+		return
+	}
+	if !ready {
+		jsonOut(w, http.StatusAccepted, map[string]any{"status": "pending"})
+		return
+	}
+	s.storeTested(w, r, account, blob.Config{Kind: blob.KindNextcloud, WebDAV: cfg})
 }
 
 func (s *Server) deleteStorage(w http.ResponseWriter, r *http.Request) {
