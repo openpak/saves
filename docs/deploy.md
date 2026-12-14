@@ -34,3 +34,9 @@ To enable cloud drive connection buttons, set the corresponding OAuth credential
 `SAVES_MICROSOFT_CLIENT_ID` + `SAVES_MICROSOFT_CLIENT_SECRET` (OneDrive),
 `SAVES_DROPBOX_CLIENT_ID` + `SAVES_DROPBOX_CLIENT_SECRET` (Dropbox),
 and/or `SAVES_PCLOUD_CLIENT_ID` + `SAVES_PCLOUD_CLIENT_SECRET` (pCloud).
+
+## Process termination
+
+Send `SIGTERM` or `SIGINT` and allow at least ten seconds before forcing a stop.
+Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
+Check the service logs before retrying interrupted writes.

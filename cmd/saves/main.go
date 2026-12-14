@@ -57,6 +57,8 @@ func required(k string) string {
 }
 
 func main() {
+	listeners := newHTTPGroup()
+	defer listeners.stop()
 	st, err := store.Open(required("SAVES_DATABASE_URL"))
 	if err != nil {
 		log.Fatalf("postgres: %v", err)
@@ -157,15 +159,20 @@ func main() {
 
 	go func() {
 		for {
-			svc.Sweep(context.Background())
-			time.Sleep(5 * time.Minute)
+			svc.Sweep(listeners.ctx)
+			select {
+			case <-listeners.ctx.Done():
+				return
+			case <-time.After(5 * time.Minute):
+			}
 		}
 	}()
 
 	addr := env("SAVES_HTTP_ADDR", ":20020")
 	log.Printf("saves listening on %s (allowance %d bytes, local %s)", addr, allowance, env("SAVES_LOCAL_DIR", "/app/data"))
 	srv := &http.Server{Addr: addr, Handler: httplog.Middleware(mux), ReadHeaderTimeout: 10 * time.Second}
-	log.Fatal(srv.ListenAndServe())
+	listeners.listen(srv)
+	listeners.wait()
 }
 
 // loadKSP reads the key seed package keys from the files the environment names. Either missing

@@ -3,6 +3,10 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.9.1 — 2026-12-14
+
+- Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
+
 ## v0.9.0 — 2026-12-13
 
 - **Single connected drive with automatic drive-to-drive transfer:** accounts have at most one connected drive at a time; connecting a different drive automatically transfers all saves from the old drive (and any OpenPak-hosted allowance) to the new drive (verified by read-back), deletes the old copies from the old drive as each version completes, and disconnects/clears the old drive's credentials automatically once empty. Switching again mid-transfer is refused with HTTP `409`.
