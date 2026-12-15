@@ -3,6 +3,12 @@
 Generated from git history on 2026-09-15. `git log` stays the source
 of truth; this file is the readable summary.
 
+## v0.9.2 — 2026-12-15
+
+- **Fix `extend_upload_timeout` lock contention and nil-pointer panic (prds#366):**
+  - `store.WritePart` now defers `FOR UPDATE OF p, v` row locks until after the blob upload callback completes (while keeping the account advisory lock and re-validating `v.status = 'uploading' AND NOT p.shared` before commit), so concurrent `POST .../extend_upload_timeout` updates on `versions.timeout_at` no longer block behind in-flight remote-storage uploads or time out in Postgres.
+  - `switchscsi` (`extend_upload_timeout` and `start_upload`) now checks errors from `ExtendTimeout` and `Version` before passing the version to `archiveOf`, eliminating the nil-pointer panic when a store query fails or is canceled.
+
 ## v0.9.1 — 2026-12-14
 
 - Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.

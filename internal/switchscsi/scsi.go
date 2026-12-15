@@ -443,9 +443,20 @@ func (s *Server) archives(ctx context.Context, w http.ResponseWriter, r *http.Re
 			notFixed(w, "this archive is already fixed")
 			return
 		}
-		_ = s.Svc.Store.ExtendTimeout(ctx, v.ID, uploadWindow)
-		v, _ = s.Svc.Store.Version(ctx, v.ID)
-		out(w, 200, map[string]any{"save_data_archive": s.archiveOf(v, sv, c, true)})
+		if err := s.Svc.Store.ExtendTimeout(ctx, v.ID, uploadWindow); err != nil {
+			nintendoErr(w, http.StatusInternalServerError, "internal_server_error", "Internal error", err.Error())
+			return
+		}
+		updated, err := s.Svc.Store.Version(ctx, v.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				nintendoErr(w, http.StatusNotFound, "resource_is_not_found", "Specified resource is not found", "Archive is not found")
+				return
+			}
+			nintendoErr(w, http.StatusInternalServerError, "internal_server_error", "Internal error", err.Error())
+			return
+		}
+		out(w, 200, map[string]any{"save_data_archive": s.archiveOf(updated, sv, c, true)})
 	case "finish_upload":
 		if !ok {
 			return
@@ -705,7 +716,12 @@ func (s *Server) startUpload(ctx context.Context, w http.ResponseWriter, r *http
 			return
 		}
 	}
-	v, _ = s.Svc.Store.Version(ctx, v.ID)
+	loaded, err := s.Svc.Store.Version(ctx, v.ID)
+	if err != nil {
+		nintendoErr(w, http.StatusInternalServerError, "internal_server_error", "Internal error", err.Error())
+		return
+	}
+	v = loaded
 	a := s.archiveOf(v, sv, c, true)
 	// The previous archive's sizes and digests ride along on a delta upload's components.
 	if prev != nil {

@@ -1,9 +1,21 @@
 package switchscsi
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"openpak/saves/internal/service"
+	"openpak/saves/internal/store"
 )
 
 func TestDigest32(t *testing.T) {
@@ -53,5 +65,118 @@ func TestClientToken(t *testing.T) {
 		if got := clientToken(in); got != want {
 			t.Errorf("clientToken(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+type extendMockDriver struct {
+	failExtend      error
+	failSecondFetch error
+	emptySecond     bool
+	versionFetches  int
+	extendCalls     int
+}
+
+func (d *extendMockDriver) Open(string) (driver.Conn, error) { return d, nil }
+func (d *extendMockDriver) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unused")
+}
+func (d *extendMockDriver) Close() error              { return nil }
+func (d *extendMockDriver) Begin() (driver.Tx, error) { return nil, errors.New("unused") }
+
+func (d *extendMockDriver) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.Contains(query, "UPDATE versions SET timeout_at=") {
+		d.extendCalls++
+		if d.failExtend != nil {
+			return nil, d.failExtend
+		}
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (d *extendMockDriver) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	now := time.Now().UTC()
+	switch {
+	case strings.Contains(query, "FROM versions v WHERE v.id="):
+		d.versionFetches++
+		if d.versionFetches >= 2 {
+			if d.failSecondFetch != nil {
+				return nil, d.failSecondFetch
+			}
+			if d.emptySecond {
+				return &mockRows{cols: []string{"id"}, empty: true}, nil
+			}
+		}
+		return &mockRows{
+			cols: []string{"id", "save_id", "number", "base_number", "status", "conflict", "pinned", "size", "sha256", "device", "backend", "location", "meta", "saved_at", "created_at", "finished_at", "timeout_at"},
+			vals: []driver.Value{int64(99), int64(10), int64(1), nil, store.Uploading, false, false, int64(0), "", "dev", "gdrive", "", []byte(`{"origin":"console"}`), nil, now, nil, now.Add(time.Minute)},
+		}, nil
+	case strings.Contains(query, "FROM parts WHERE version_id="):
+		return &mockRows{cols: []string{"id", "version_id", "idx", "kind", "status", "size", "digest", "content_sha256", "key", "enc_scheme", "enc_key_id", "cipher_size", "cipher_sha256", "shared"}, empty: true}, nil
+	case strings.Contains(query, "FROM saves WHERE account_id"):
+		return &mockRows{
+			cols: []string{"id", "account_id", "platform", "title_id", "created_at"},
+			vals: []driver.Value{int64(10), "acct-1", Platform, "0100000000000000", now},
+		}, nil
+	default:
+		return nil, fmt.Errorf("unexpected query: %s", query)
+	}
+}
+
+type mockRows struct {
+	cols  []string
+	vals  []driver.Value
+	empty bool
+	done  bool
+}
+
+func (r *mockRows) Columns() []string { return r.cols }
+func (r *mockRows) Close() error      { return nil }
+func (r *mockRows) Next(dest []driver.Value) error {
+	if r.empty || r.done {
+		return io.EOF
+	}
+	r.done = true
+	copy(dest, r.vals)
+	return nil
+}
+
+func TestExtendUploadTimeoutHandlesStoreErrorsWithoutPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		failExtend      error
+		failSecondFetch error
+		emptySecond     bool
+		wantStatus      int
+		wantFetches     int
+	}{
+		{name: "extend canceled", failExtend: context.Canceled, wantStatus: http.StatusInternalServerError, wantFetches: 1},
+		{name: "version refetch canceled", failSecondFetch: context.Canceled, wantStatus: http.StatusInternalServerError, wantFetches: 2},
+		{name: "version disappeared", emptySecond: true, wantStatus: http.StatusNotFound, wantFetches: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drv := &extendMockDriver{failExtend: tc.failExtend, failSecondFetch: tc.failSecondFetch, emptySecond: tc.emptySecond}
+			drvName := fmt.Sprintf("scsi-extend-mock-%d", time.Now().UnixNano())
+			sql.Register(drvName, drv)
+			db, err := sql.Open(drvName, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			srv := &Server{Svc: &service.Service{Store: store.NewWithDB(db)}}
+			req := httptest.NewRequest(http.MethodPost, "/scsi/api/console/v3/save_data_archives/99/extend_upload_timeout", nil)
+			req.Header.Set("X-OpenPak-Account", "acct-1")
+			req.Header.Set("X-OpenPak-NSA", "00000000000000aa")
+			rec := httptest.NewRecorder()
+
+			srv.storage(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d, body = %s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if drv.extendCalls != 1 || drv.versionFetches != tc.wantFetches {
+				t.Fatalf("extendCalls=%d versionFetches=%d, want 1 and %d", drv.extendCalls, drv.versionFetches, tc.wantFetches)
+			}
+		})
 	}
 }

@@ -146,7 +146,7 @@ JSON and wraps its object: `{"save_data_archive": {...}}`, `{"component_file": {
 | `POST save_data_archives/start_upload` | metadata (below) | 201, a new archive in `uploading` with one `meta` component in `hand_over` | N |
 | `POST save_data_archives/<prev>/start_upload` | metadata | 201, a new archive whose components mirror `<prev>`'s, all `hand_over`; `previous_save_data_archive_id` = `<prev>` | N |
 | `POST save_data_archives/<id>/component_files/create` | `{"index", "datatype"}` | 201, the component with `put_url` | N |
-| `POST save_data_archives/<id>/extend_upload_timeout` | — | the archive, timeout pushed out | N, K |
+| `POST save_data_archives/<id>/extend_upload_timeout` | — | the archive, timeout pushed out (does not block on concurrent part uploads; returns structured 404/500 if the archive is gone or the store fails) | N, K |
 | `POST save_data_archives/<id>/finish_upload` | `{"encoded_mac": <16 bytes b64url>}` | the archive, `status: fixed`, `finished_at_as_unixtime` set, never-uploaded components dropped | N, K |
 | `POST save_data_archives/<id>/generate_key_seed_package` | `{"encoded_challenge": <16 bytes b64url>}` | `{"encoded_key_seed_package": <512 bytes b64url>}` | N, K |
 | `POST save_data_archives/<id>/start_download` | — | the archive with `get_url` on every fixed component and a timeout | N |

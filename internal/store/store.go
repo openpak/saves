@@ -201,6 +201,9 @@ type Settings struct {
 
 type Store struct{ db *sql.DB }
 
+// NewWithDB wraps an already-open *sql.DB (used by unit tests with mock drivers).
+func NewWithDB(db *sql.DB) *Store { return &Store{db: db} }
+
 func Open(url string) (*Store, error) {
 	db, err := sql.Open("postgres", url)
 	if err != nil {
@@ -389,7 +392,9 @@ func (s *Store) SetPartStatus(ctx context.Context, id int64, status string, size
 
 // WritePart serializes allowance writes with uploads, completion and deletion for this
 // account. The writer gets the bytes available for this component, including any bytes
-// it replaces. Holding the lock through the write also bounds chunked HTTP requests.
+// it replaces. Holding the account advisory lock through the write bounds chunked HTTP
+// requests, while deferring the FOR UPDATE row locks until after write returns so
+// concurrent ExtendTimeout updates on versions.timeout_at never block on network I/O.
 func (s *Store) WritePart(ctx context.Context, id int64, quota int64, write func(room int64) (PartWrite, error)) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -408,7 +413,7 @@ func (s *Store) WritePart(ctx context.Context, id int64, quota int64, write func
 		return err
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT v.status, coalesce(p.size,0), p.shared FROM parts p
-		JOIN versions v ON v.id=p.version_id WHERE p.id=$1 FOR UPDATE OF p, v`, id).
+		JOIN versions v ON v.id=p.version_id WHERE p.id=$1`, id).
 		Scan(&status, &oldSize, &shared); err != nil {
 		return err
 	}
@@ -434,6 +439,20 @@ func (s *Store) WritePart(ctx context.Context, id int64, quota int64, write func
 	}
 	if room >= 0 && w.PlainSize > room {
 		return ErrQuota{Used: quota - room, Limit: quota, Wanted: w.PlainSize}
+	}
+	// Re-check status and shared under row locks only at commit time so ExtendTimeout
+	// never blocks while bytes stream to remote storage, yet a version abandoned or
+	// deleted mid-upload still fails cleanly with ErrNotUploading.
+	if err := tx.QueryRowContext(ctx, `SELECT v.status, p.shared FROM parts p
+		JOIN versions v ON v.id=p.version_id WHERE p.id=$1 FOR UPDATE OF p, v`, id).
+		Scan(&status, &shared); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrNotUploading
+		}
+		return err
+	}
+	if status != Uploading || shared {
+		return ErrNotUploading
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE parts SET status='uploading', size=$2, digest=$3, content_sha256=$4, enc_scheme=$5, enc_key_id=$6, cipher_size=$7, cipher_sha256=$8 WHERE id=$1`,
 		id, w.PlainSize, w.Digest, w.ContentSHA256, w.EncScheme, w.EncKeyID, w.CipherSize, w.CipherSHA256); err != nil {
