@@ -374,3 +374,7 @@ retirement never touch blobs. The website's `GET .../saves` lists them with `con
 ### Google Drive multipart uploads
 
 For components up to 4 MiB after encryption, the service checks the complete body against its declared length before sending a fixed-length multipart request to Drive. Larger components and those with unknown lengths use resumable uploads. Allow memory for each concurrent small upload.
+
+### Concurrent upload starts
+
+From v0.9.4, external-drive uploads reserve their next version number under a short lock on the save. They can start while another component is transferring. Metered uploads still serialize allowance checks by account. Restore uses the same lock for version numbering.

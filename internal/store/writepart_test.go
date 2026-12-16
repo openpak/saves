@@ -15,11 +15,11 @@ import (
 )
 
 type recordedSQL struct {
-	mu           sync.Mutex
-	queries      []string
-	postWriteSt  string
-	committed    bool
-	rolledBack   bool
+	mu          sync.Mutex
+	queries     []string
+	postWriteSt string
+	committed   bool
+	rolledBack  bool
 }
 
 type mockDriver struct{ rec *recordedSQL }
@@ -164,7 +164,7 @@ func TestWritePartRejectsMidUploadAbandon(t *testing.T) {
 	}
 }
 
-func TestWritePartDoesNotBlockExtendTimeout(t *testing.T) {
+func TestWritePartDoesNotBlockExtendTimeoutOrRemoteStart(t *testing.T) {
 	url := os.Getenv("SAVES_TEST_DATABASE_URL")
 	if url == "" {
 		t.Skip("SAVES_TEST_DATABASE_URL not set")
@@ -206,6 +206,11 @@ func TestWritePartDoesNotBlockExtendTimeout(t *testing.T) {
 	if err := st.ExtendTimeout(extCtx, v.ID, 10*time.Minute); err != nil {
 		close(releaseWrite)
 		t.Fatalf("ExtendTimeout blocked during WritePart: %v", err)
+	}
+	next, startErr := st.NewVersion(extCtx, sv.ID, nil, "dev", Location{Backend: "gdrive"}, nil, 0, nil, time.Minute, 0)
+	if startErr != nil || next.Number != v.Number+1 {
+		close(releaseWrite)
+		t.Fatalf("remote start during WritePart: version=%v error=%v", next, startErr)
 	}
 	close(releaseWrite)
 	if err := <-writeErr; err != nil {

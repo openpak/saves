@@ -272,12 +272,12 @@ func (s *Store) NewVersion(ctx context.Context, saveID int64, base *int, device 
 		return nil, err
 	}
 	defer tx.Rollback()
-	// ponytail: one advisory lock per account serialises numbering and the reservation
-	// together; split it per save if one account's uploads ever contend.
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(account_id)::bigint) FROM saves WHERE id=$1`, saveID); err != nil {
-		return nil, err
-	}
+	// Only metered reservations share the account lock with PUT. Remote
+	// starts need a version number, not a wait for another transfer.
 	if quota > 0 {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(account_id)::bigint) FROM saves WHERE id=$1`, saveID); err != nil {
+			return nil, err
+		}
 		var used int64
 		if err := tx.QueryRowContext(ctx, `SELECT coalesce(sum(`+chargedBytes+`),0) FROM versions v JOIN saves s ON s.id=v.save_id
 			WHERE s.account_id=(SELECT account_id FROM saves WHERE id=$1) AND v.backend=$2 AND v.status IN ('live','uploading')`, saveID, loc.Backend).Scan(&used); err != nil {
@@ -286,6 +286,9 @@ func (s *Store) NewVersion(ctx context.Context, saveID int64, base *int, device 
 		if used+size > quota {
 			return nil, ErrQuota{Used: used, Limit: quota, Wanted: size}
 		}
+	}
+	if err := lockVersionNumber(ctx, tx, saveID); err != nil {
+		return nil, err
 	}
 	var maxLive sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `SELECT max(number) FROM versions WHERE save_id=$1 AND status='live'`, saveID).Scan(&maxLive); err != nil {
@@ -727,6 +730,9 @@ func (s *Store) Restore(ctx context.Context, id int64) (*Version, []Version, err
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(account_id)::bigint) FROM saves WHERE id=$1`, src.SaveID); err != nil {
 		return nil, nil, err
 	}
+	if err := lockVersionNumber(ctx, tx, src.SaveID); err != nil {
+		return nil, nil, err
+	}
 	meta := map[string]any{}
 	for k, v := range src.Meta {
 		meta[k] = v
@@ -1079,4 +1085,11 @@ func (s *Store) DropEmptySaves(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// Both version allocators lock the save before reading max(number). Take
+// this after any account lock and allow concurrent foreign-key references.
+func lockVersionNumber(ctx context.Context, tx *sql.Tx, saveID int64) error {
+	_, err := tx.ExecContext(ctx, `SELECT id FROM saves WHERE id=$1 FOR NO KEY UPDATE`, saveID)
+	return err
 }
