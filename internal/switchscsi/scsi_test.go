@@ -1,6 +1,7 @@
 package switchscsi
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -178,5 +180,50 @@ func TestExtendUploadTimeoutHandlesStoreErrorsWithoutPanic(t *testing.T) {
 				t.Fatalf("extendCalls=%d versionFetches=%d, want 1 and %d", drv.extendCalls, drv.versionFetches, tc.wantFetches)
 			}
 		})
+	}
+}
+
+func TestStageUpload(t *testing.T) {
+	if _, err := stageUpload(strings.NewReader("abc"), 4); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatal(err)
+	}
+	for _, size := range []int64{3, -1, stageLimit + 1} {
+		in := strings.NewReader("abc")
+		out, err := stageUpload(in, size)
+		if err != nil || (out == in) != (size != 3) {
+			t.Fatalf("size=%d err=%v", size, err)
+		}
+		data, err := io.ReadAll(out)
+		if err != nil || string(data) != "abc" {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestUploadIdleDeadline(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reader := &uploadReader{body: r.Body, controller: http.NewResponseController(w), idle: 100 * time.Millisecond}
+		if _, err := stageUpload(reader, 2); err == nil || reader.received != 1 {
+			t.Errorf("received=%d err=%v", reader.received, err)
+		}
+		w.WriteHeader(http.StatusRequestTimeout)
+	}))
+	defer server.Close()
+	conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, "PUT / HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\nx"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 408 {
+		t.Fatal(resp.StatusCode)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -963,8 +964,24 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "archive is fixed", http.StatusConflict)
 		return
 	}
+	input := &uploadReader{body: r.Body, controller: http.NewResponseController(w), idle: 30 * time.Second}
+	var source io.Reader = input
+	if v.Backend == blob.KindGoogle && r.ContentLength >= 0 && r.ContentLength <= stageLimit {
+		select {
+		case uploadSlots <- struct{}{}:
+			defer func() { <-uploadSlots }()
+		case <-ctx.Done():
+			return
+		}
+		source, err = stageUpload(input, r.ContentLength)
+		if err != nil {
+			log.Printf("[scsi] incomplete component received=%d expected=%d timeout=%t", input.received, r.ContentLength, errors.Is(err, os.ErrDeadlineExceeded))
+			http.Error(w, "incomplete component", http.StatusRequestTimeout)
+			return
+		}
+	}
 	err = s.Svc.Store.WritePart(ctx, p.ID, s.Svc.Quota(v.Backend), func(room int64) (store.PartWrite, error) {
-		body := io.Reader(r.Body)
+		body := source
 		if room >= 0 {
 			if r.ContentLength > room {
 				return store.PartWrite{}, store.ErrQuota{Used: s.Svc.Allowance - room, Limit: s.Svc.Allowance, Wanted: r.ContentLength}
@@ -978,6 +995,10 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request) {
 		return pw, err
 	})
 	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
+			http.Error(w, "incomplete component", http.StatusRequestTimeout)
+			return
+		}
 		log.Printf("[scsi] blob put part=%d: %v", p.ID, err)
 		var q store.ErrQuota
 		if errors.As(err, &q) {

@@ -378,3 +378,13 @@ For components up to 4 MiB after encryption, the service checks the complete bod
 ### Concurrent upload starts
 
 From v0.9.4, external-drive uploads reserve their next version number under a short lock on the save. They can start while another component is transferring. Metered uploads still serialize allowance checks by account. Restore uses the same lock for version numbering.
+
+### Interrupted Switch components
+
+From v0.9.5 the service allows 30 seconds between request-body reads.
+A stalled read returns HTTP 408. The limit resets as data arrives and does
+not include storage I/O. For Google Drive, components with a known length
+up to 9 MiB are read before opening a database write transaction. At most
+eight such components are staged at once. Allow up to 72 MiB for these
+buffers in addition to encryption and provider overhead. Larger or
+unknown-length requests continue to stream.
