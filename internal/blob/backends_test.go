@@ -119,6 +119,9 @@ func TestGoogleDriveBackend(t *testing.T) {
 	})
 	mux.HandleFunc("POST /upload/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		if r.ContentLength != int64(len(body)) || len(r.TransferEncoding) != 0 {
+			t.Errorf("multipart length %d, received %d, encoding %v", r.ContentLength, len(body), r.TransferEncoding)
+		}
 		// The multipart carries metadata then bytes; pull the name and the last part crudely.
 		s := string(body)
 		name := s[strings.Index(s, `"name":"`)+8:]
@@ -154,6 +157,14 @@ func TestGoogleDriveBackend(t *testing.T) {
 	}
 	ctx := context.Background()
 	key := "acct/citron/0100/7/0/7"
+	for _, size := range []int64{10, 12} {
+		if err := b.Put(ctx, key, strings.NewReader("hello drive"), size); err == nil {
+			t.Fatalf("accepted incorrect size %d", size)
+		}
+		if files["file-1"] != nil {
+			t.Fatal("uploaded invalid multipart body")
+		}
+	}
 	if err := b.Put(ctx, key, strings.NewReader("hello drive"), 11); err != nil {
 		t.Fatalf("put: %v", err)
 	}

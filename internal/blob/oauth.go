@@ -559,12 +559,12 @@ func (o *oauthBackend) drivePut(ctx context.Context, key string, r io.Reader, si
 		return err
 	}
 	if size >= 0 && size <= driveMultipartLimit {
-		return o.drivePutMultipart(ctx, folder, existing, key, r)
+		return o.drivePutMultipart(ctx, folder, existing, key, r, size)
 	}
 	return o.drivePutResumable(ctx, folder, existing, key, r, size)
 }
 
-func (o *oauthBackend) drivePutMultipart(ctx context.Context, folder string, existing *driveFile, key string, r io.Reader) error {
+func (o *oauthBackend) drivePutMultipart(ctx context.Context, folder string, existing *driveFile, key string, r io.Reader, size int64) error {
 	access, err := o.token(ctx)
 	if err != nil {
 		return err
@@ -574,43 +574,43 @@ func (o *oauthBackend) drivePutMultipart(ctx context.Context, folder string, exi
 		method, target = http.MethodPatch, GoogleAPI+"/upload/drive/v3/files/"+url.PathEscape(existing.ID)+"?uploadType=multipart&fields=id"
 	}
 
-	pr, pw := io.Pipe()
-	mw := multipart.NewWriter(pw)
-	boundary := mw.Boundary()
-	req, err := http.NewRequestWithContext(ctx, method, target, pr)
+	// Finish bounded multipart bodies before opening the Drive request. This
+	// supplies Content-Length and keeps slow client reads off the upstream clock.
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	meta := map[string]any{"name": key}
+	if existing == nil {
+		meta["parents"] = []string{folder}
+	}
+	part, err := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/json; charset=UTF-8"}})
 	if err != nil {
-		_ = pr.Close()
+		return err
+	}
+	if err := json.NewEncoder(part).Encode(meta); err != nil {
+		return err
+	}
+	data, err := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/octet-stream"}})
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(data, io.LimitReader(r, size+1))
+	if err != nil {
+		return err
+	}
+	if n != size {
+		return fmt.Errorf("drive multipart: expected %d bytes, received %d", size, n)
+	}
+	if err := mw.Close(); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, &body)
+	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+access)
-	req.Header.Set("Content-Type", "multipart/related; boundary="+boundary)
-
-	go func() {
-		meta := map[string]any{"name": key}
-		if existing == nil {
-			meta["parents"] = []string{folder}
-		}
-		mh := textproto.MIMEHeader{"Content-Type": {"application/json; charset=UTF-8"}}
-		part, perr := mw.CreatePart(mh)
-		if perr == nil {
-			perr = json.NewEncoder(part).Encode(meta)
-		}
-		if perr == nil {
-			var data io.Writer
-			data, perr = mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/octet-stream"}})
-			if perr == nil {
-				_, perr = io.Copy(data, r)
-			}
-		}
-		if perr == nil {
-			perr = mw.Close()
-		}
-		_ = pw.CloseWithError(perr)
-	}()
-
+	req.Header.Set("Content-Type", "multipart/related; boundary="+mw.Boundary())
 	resp, err := oauthHTTPClient.Do(req)
 	if err != nil {
-		_ = pr.CloseWithError(err)
 		return err
 	}
 	defer resp.Body.Close()

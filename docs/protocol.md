@@ -370,3 +370,7 @@ version whose `meta` is `{"origin":"blob","label","user","icon_id","data_md5",..
 erased with the account. Retention is per platform (`SAVES_BLOB_KEEP=ps3=1,default=1`): older
 versions beyond that are deleted after a successful put. The Switch retention and the emulator
 retirement never touch blobs. The website's `GET .../saves` lists them with `console` set to the label.
+
+### Google Drive multipart uploads
+
+For components up to 4 MiB after encryption, the service checks the complete body against its declared length before sending a fixed-length multipart request to Drive. Larger components and those with unknown lengths use resumable uploads. Allow memory for each concurrent small upload.
