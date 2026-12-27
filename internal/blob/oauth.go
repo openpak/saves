@@ -20,8 +20,7 @@ import (
 // The consumer clouds. Each is reached with a token the player granted through the provider's
 // consent page; nothing here needs a client SDK, only REST APIs and token endpoints. Scopes are
 // the narrowest app-folder permissions available: Google's drive.file, Microsoft's
-// Files.ReadWrite.AppFolder, Dropbox's App folder, and pCloud's App folder, so OpenPak never
-// sees the rest of anyone's drive.
+// Files.ReadWrite.AppFolder, Dropbox's App folder, and pCloud's dedicated OpenPak Saves folder.
 //
 // Endpoints are variables so a test can stand in for the provider.
 var (
@@ -1250,25 +1249,87 @@ func (o *oauthBackend) dropboxStat(ctx context.Context, key string) (int64, erro
 
 // ---- pCloud ----
 //
-// An App folder pCloud app treats folderid=0 (path "/") as the root of /Applications/<name>.
-// Keys are encoded to flat collision-free filenames directly inside folderid=0 so no nested
-// folder creation is needed; uploadfile streams arbitrary sizes with nopartial=1.
+// Files live inside a dedicated "OpenPak Saves" folder created under folderid=0 via
+// createfolderifnotexists, so both Full-access and App-folder pCloud apps keep OpenPak's
+// encrypted blobs isolated from the player's root directory. Keys are encoded to flat
+// collision-free filenames directly inside that folder; uploadfile streams arbitrary sizes
+// with nopartial=1.
+
+const pcloudFolderName = "OpenPak Saves"
 
 func pcloudFilename(key string) string {
 	return strings.NewReplacer("_", "_u", "/", "_s").Replace(strings.TrimLeft(key, "/"))
+}
+
+func pcloudPath(key string) string {
+	return "/" + pcloudFolderName + "/" + pcloudFilename(key)
 }
 
 func (o *oauthBackend) pcloudBase() string {
 	return pcloudBaseURL(o.cfg.Location)
 }
 
+func (o *oauthBackend) pcloudFolder(ctx context.Context) (string, error) {
+	o.mu.Lock()
+	id := o.folderID
+	o.mu.Unlock()
+	if id != "" {
+		return id, nil
+	}
+	o.folderMu.Lock()
+	defer o.folderMu.Unlock()
+
+	o.mu.Lock()
+	id = o.folderID
+	o.mu.Unlock()
+	if id != "" {
+		return id, nil
+	}
+
+	q := url.Values{"folderid": {"0"}, "name": {pcloudFolderName}}
+	resp, err := o.req(ctx, http.MethodGet, o.pcloudBase()+"/createfolderifnotexists?"+q.Encode(), nil, 0)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", fmt.Errorf("pcloud createfolderifnotexists: %s %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	var out struct {
+		Result   int    `json:"result"`
+		Error    string `json:"error"`
+		Metadata struct {
+			FolderID int64 `json:"folderid"`
+		} `json:"metadata"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out); err != nil {
+		return "", fmt.Errorf("pcloud createfolderifnotexists: decode: %w", err)
+	}
+	if out.Result != 0 {
+		return "", fmt.Errorf("pcloud createfolderifnotexists: %d %s", out.Result, out.Error)
+	}
+	if out.Metadata.FolderID <= 0 {
+		return "", errors.New("pcloud createfolderifnotexists: missing folderid")
+	}
+	id = strconv.FormatInt(out.Metadata.FolderID, 10)
+	o.mu.Lock()
+	o.folderID = id
+	o.mu.Unlock()
+	return id, nil
+}
+
 func (o *oauthBackend) pcloudPut(ctx context.Context, key string, r io.Reader, _ int64) error {
+	folderID, err := o.pcloudFolder(ctx)
+	if err != nil {
+		return err
+	}
 	access, err := o.token(ctx)
 	if err != nil {
 		return err
 	}
 	name := pcloudFilename(key)
-	q := url.Values{"folderid": {"0"}, "nopartial": {"1"}, "filename": {name}}
+	q := url.Values{"folderid": {folderID}, "nopartial": {"1"}, "filename": {name}}
 	target := o.pcloudBase() + "/uploadfile?" + q.Encode()
 
 	pr, pw := io.Pipe()
@@ -1311,13 +1372,16 @@ func (o *oauthBackend) pcloudPut(ctx context.Context, key string, r io.Reader, _
 		return fmt.Errorf("pcloud upload: decode: %w", err)
 	}
 	if out.Result != 0 {
+		if out.Result == 2005 {
+			o.invalidateFolder(folderID)
+		}
 		return fmt.Errorf("pcloud upload: %d %s", out.Result, out.Error)
 	}
 	return nil
 }
 
 func (o *oauthBackend) pcloudGet(ctx context.Context, key string) (io.ReadCloser, int64, error) {
-	q := url.Values{"path": {"/" + pcloudFilename(key)}}
+	q := url.Values{"path": {pcloudPath(key)}}
 	resp, err := o.req(ctx, http.MethodGet, o.pcloudBase()+"/getfilelink?"+q.Encode(), nil, 0)
 	if err != nil {
 		return nil, 0, err
@@ -1359,7 +1423,7 @@ func (o *oauthBackend) pcloudGet(ctx context.Context, key string) (io.ReadCloser
 }
 
 func (o *oauthBackend) pcloudDelete(ctx context.Context, key string) error {
-	q := url.Values{"path": {"/" + pcloudFilename(key)}}
+	q := url.Values{"path": {pcloudPath(key)}}
 	resp, err := o.req(ctx, http.MethodGet, o.pcloudBase()+"/deletefile?"+q.Encode(), nil, 0)
 	if err != nil {
 		return err
@@ -1375,15 +1439,15 @@ func (o *oauthBackend) pcloudDelete(ctx context.Context, key string) error {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out); err != nil {
 		return fmt.Errorf("pcloud delete: decode: %w", err)
 	}
-	// 2009 = File not found (already deleted).
-	if out.Result != 0 && out.Result != 2009 {
+	// 2005 = Directory does not exist, 2009 = File not found (already deleted).
+	if out.Result != 0 && out.Result != 2005 && out.Result != 2009 {
 		return fmt.Errorf("pcloud delete: %d %s", out.Result, out.Error)
 	}
 	return nil
 }
 
 func (o *oauthBackend) pcloudStat(ctx context.Context, key string) (int64, error) {
-	q := url.Values{"path": {"/" + pcloudFilename(key)}}
+	q := url.Values{"path": {pcloudPath(key)}}
 	resp, err := o.req(ctx, http.MethodGet, o.pcloudBase()+"/stat?"+q.Encode(), nil, 0)
 	if err != nil {
 		return 0, err

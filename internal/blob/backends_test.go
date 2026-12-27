@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -918,6 +919,9 @@ func TestPCloudBackend(t *testing.T) {
 
 	var mu sync.Mutex
 	files := map[string][]byte{}
+	folderID := int64(4242)
+	folderCreates := 0
+	folderMissing := false
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /oauth2_token", func(w http.ResponseWriter, r *http.Request) {
@@ -935,9 +939,33 @@ func TestPCloudBackend(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"result": 0, "email": "player@pcloud.eu"})
 	})
+	mux.HandleFunc("GET /createfolderifnotexists", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer pc-tok-eu" {
+			w.WriteHeader(401)
+			return
+		}
+		if r.URL.Query().Get("folderid") != "0" || r.URL.Query().Get("name") != pcloudFolderName {
+			w.WriteHeader(400)
+			return
+		}
+		mu.Lock()
+		folderCreates++
+		folderMissing = false
+		id := folderID
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": 0, "metadata": map[string]any{"folderid": id, "path": "/" + pcloudFolderName}})
+	})
 	mux.HandleFunc("POST /uploadfile", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer pc-tok-eu" || r.URL.Query().Get("nopartial") != "1" {
 			w.WriteHeader(400)
+			return
+		}
+		mu.Lock()
+		wantFolder := strconv.FormatInt(folderID, 10)
+		missing := folderMissing
+		mu.Unlock()
+		if r.URL.Query().Get("folderid") != wantFolder {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": 2005, "error": "Directory does not exist."})
 			return
 		}
 		mr, err := r.MultipartReader()
@@ -951,9 +979,13 @@ func TestPCloudBackend(t *testing.T) {
 			return
 		}
 		data, _ := io.ReadAll(part)
+		if missing {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": 2005, "error": "Directory does not exist."})
+			return
+		}
 		name := r.URL.Query().Get("filename")
 		mu.Lock()
-		files["/"+name] = data
+		files["/"+pcloudFolderName+"/"+name] = data
 		mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"result": 0})
 	})
@@ -984,11 +1016,16 @@ func TestPCloudBackend(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": 2009, "error": "File not found."})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"result": 0, "hosts": []string{"c1.pcloud.com"}, "path": "/dl" + p})
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": 0, "hosts": []string{"c1.pcloud.com"}, "path": "/dl/" + url.PathEscape(p)})
 	})
-	mux.HandleFunc("GET /dl/{name}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /dl/{encoded}", func(w http.ResponseWriter, r *http.Request) {
+		p, err := url.PathUnescape(r.PathValue("encoded"))
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
 		mu.Lock()
-		b, ok := files["/"+r.PathValue("name")]
+		b, ok := files[p]
 		mu.Unlock()
 		if !ok {
 			w.WriteHeader(404)
@@ -1004,9 +1041,14 @@ func TestPCloudBackend(t *testing.T) {
 		}
 		p := r.URL.Query().Get("path")
 		mu.Lock()
+		missing := folderMissing
 		_, ok := files[p]
 		delete(files, p)
 		mu.Unlock()
+		if missing {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": 2005, "error": "Directory does not exist."})
+			return
+		}
 		if !ok {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": 2009, "error": "File not found."})
 			return
@@ -1041,6 +1083,15 @@ func TestPCloudBackend(t *testing.T) {
 	if err := b.Put(ctx, key, bytes.NewReader(payload), int64(len(payload))); err != nil {
 		t.Fatalf("pcloud put: %v", err)
 	}
+	if err := b.Put(ctx, key+"-2", bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatalf("pcloud second put: %v", err)
+	}
+	mu.Lock()
+	createsAfterTwoPuts := folderCreates
+	mu.Unlock()
+	if createsAfterTwoPuts != 2 { // 1 from Test() backend + 1 cached for b
+		t.Fatalf("expected cached folderid across puts, got %d createfolderifnotexists calls", createsAfterTwoPuts)
+	}
 	if n, err := b.Stat(ctx, key); err != nil || n != 123 {
 		t.Fatalf("pcloud stat: %d %v", n, err)
 	}
@@ -1059,6 +1110,20 @@ func TestPCloudBackend(t *testing.T) {
 	// Second delete (result=2009) is idempotent.
 	if err := b.Delete(ctx, key); err != nil {
 		t.Fatalf("pcloud idempotent delete: %v", err)
+	}
+	// Missing folder (result=2005) invalidates cached folderid and deletes idempotently; next put recreates folder.
+	mu.Lock()
+	folderMissing = true
+	folderID = 4343
+	mu.Unlock()
+	if err := b.Delete(ctx, key); err != nil {
+		t.Fatalf("pcloud delete when folder missing: %v", err)
+	}
+	if err := b.Put(ctx, key, bytes.NewReader(payload), int64(len(payload))); err == nil {
+		t.Fatal("expected first put after folder deletion to fail with 2005")
+	}
+	if err := b.Put(ctx, key, bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatalf("expected retry put after folder invalidation to recreate folder and succeed: %v", err)
 	}
 }
 

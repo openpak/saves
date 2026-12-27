@@ -33,7 +33,10 @@ To enable cloud drive connection buttons, set the corresponding OAuth credential
 `SAVES_GOOGLE_CLIENT_ID` + `SAVES_GOOGLE_CLIENT_SECRET` (Google Drive),
 `SAVES_MICROSOFT_CLIENT_ID` + `SAVES_MICROSOFT_CLIENT_SECRET` (OneDrive),
 `SAVES_DROPBOX_CLIENT_ID` + `SAVES_DROPBOX_CLIENT_SECRET` (Dropbox),
-and/or `SAVES_PCLOUD_CLIENT_ID` + `SAVES_PCLOUD_CLIENT_SECRET` (pCloud).
+and/or `SAVES_PCLOUD_CLIENT_ID` + `SAVES_PCLOUD_CLIENT_SECRET` (pCloud — register redirect URI
+`https://<host>/account/saves/storage/oauth/pcloud/callback`; encrypted saves are stored inside
+a dedicated `/OpenPak Saves` folder created via `createfolderifnotexists`, which works with both
+App-folder and Full-access pCloud apps).
 
 ## Process termination
 
